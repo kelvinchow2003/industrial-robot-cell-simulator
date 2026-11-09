@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Large upstream originals; re-fetch with the command in README (decimated copies in assets/robots are committed)
+assets/third_party/menagerie/
+# Generated browser bundle
+web/spike/cell.mjb
+web/spike/init.json
+*.cell.bak

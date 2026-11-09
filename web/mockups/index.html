@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CellSim UI Mockup</title>
+<style>
+:root{
+  --bg:#eef0f3; --panel:#ffffff; --panel-2:#f7f8fa; --line:#e1e5ea; --line-2:#cfd5dc;
+  --ink:#1b2430; --ink-2:#4a5664; --ink-3:#7b8794;
+  --accent:#1f6feb; --accent-soft:#e8f0fe; --ok:#1a9e5f; --ok-soft:#e3f6ec; --warn:#c7811a; --warn-soft:#fdf2df;
+  --bad:#d64545; --bad-soft:#fde8e8; --claude:#c96442; --claude-soft:#fbeee8;
+  --r:12px; --shadow:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.06);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.45 "Segoe UI",system-ui,-apple-system,sans-serif;overflow:hidden}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+.app{display:grid;grid-template-rows:56px 1fr auto;height:100%}
+/* ---------- top bar ---------- */
+.top{display:flex;align-items:center;gap:14px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.2px}
+.logo i{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,#1f6feb,#55a3ff);display:grid;place-items:center;color:#fff;font-style:normal;font-size:14px}
+.modes{display:flex;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:3px}
+.modes button{padding:6px 16px;border-radius:7px;font-weight:600;color:var(--ink-2)}
+.modes button.on{background:var(--panel);color:var(--ink);box-shadow:var(--shadow)}
+.cellname{color:var(--ink-2);font-weight:600;margin-left:6px}
+.cellname small{color:var(--ink-3);font-weight:400;margin-left:6px}
+.spacer{flex:1}
+.iconbtn{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:var(--ink-2)}
+.iconbtn:hover{background:var(--panel-2)}
+.play{display:flex;align-items:center;gap:8px;background:var(--accent);color:#fff;padding:8px 16px;border-radius:9px;font-weight:600}
+.play:hover{filter:brightness(1.05)}
+.claudepill{display:flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;background:var(--claude-soft);color:var(--claude);font-weight:600;font-size:12.5px}
+.claudepill b{width:7px;height:7px;border-radius:50%;background:var(--claude)}
+/* ---------- main area ---------- */
+.main{display:grid;grid-template-columns:268px 1fr 288px;min-height:0}
+.app.present .main{grid-template-columns:1fr}
+.app.present .side,.app.present .bottom,.app.present .top,.app.present .hint,.app.present .viewtools{display:none}
+.app.present{grid-template-rows:1fr}
+.side{background:var(--panel);border-right:1px solid var(--line);overflow:auto;min-width:0}
+.side.right{border-right:0;border-left:1px solid var(--line)}
+.sec{padding:14px}
+.sec h3{margin:0 0 10px;font-size:11.5px;letter-spacing:.6px;text-transform:uppercase;color:var(--ink-3)}
+.search{width:100%;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel-2);font:inherit;color:var(--ink)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{padding:4px 10px;border-radius:999px;border:1px solid var(--line);font-size:12.5px;color:var(--ink-2)}
+.chip.on{background:var(--ink);border-color:var(--ink);color:#fff}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tile{border:1px solid var(--line);border-radius:10px;padding:8px;background:var(--panel);cursor:grab;user-select:none;transition:.15s}
+.tile:hover{border-color:var(--accent);box-shadow:var(--shadow)}
+.tile svg{width:100%;height:58px;display:block;background:var(--panel-2);border-radius:7px}
+.tile b{display:block;font-size:12.5px;margin-top:6px}
+.tile span{font-size:11.5px;color:var(--ink-3)}
+.block{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--line);border-radius:10px;margin-bottom:7px;cursor:grab;background:var(--panel);user-select:none}
+.block:hover{border-color:var(--accent)}
+.block .ic{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;font-size:14px}
+.block b{font-size:13px}.block span{display:block;font-size:11.5px;color:var(--ink-3)}
+.tmpl{display:block;width:100%;text-align:left;padding:9px 10px;border-radius:9px;border:1px dashed var(--line-2);margin-bottom:6px;color:var(--ink-2)}
+.tmpl:hover{border-color:var(--accent);color:var(--accent)}
+.bigaction{width:100%;padding:11px;border-radius:10px;background:var(--accent-soft);color:var(--accent);font-weight:700;margin-bottom:12px}
+/* ---------- viewport ---------- */
+.viewport{position:relative;overflow:hidden;background:radial-gradient(1200px 600px at 50% 10%,#f9fafb,#e3e7ec)}
+#scene{position:absolute;inset:0;width:100%;height:100%}
+.float{position:absolute;background:rgba(255,255,255,.94);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
+.hint{left:14px;bottom:14px;padding:8px 13px;color:var(--ink-2);font-size:13px;max-width:70%}
+.hint kbd{font:600 11px "Segoe UI";background:var(--panel-2);border:1px solid var(--line);border-radius:5px;padding:1px 5px}
+.viewtools{right:14px;top:14px;display:flex;flex-direction:column;padding:4px}
+.viewtools button{width:34px;height:34px;border-radius:8px;color:var(--ink-2);font-size:15px}
+.viewtools button:hover{background:var(--panel-2)}
+.status{left:50%;top:14px;transform:translateX(-50%);padding:8px 14px;font-weight:600;display:none;align-items:center;gap:8px}
+.status.show{display:flex}
+.status.ok{color:var(--ok)}.status.warn{color:var(--warn)}.status.bad{color:var(--bad)}
+.status.accent{color:var(--accent)}
+.toast{right:14px;bottom:14px;padding:10px 12px;display:none;align-items:center;gap:10px;max-width:360px;border-left:3px solid var(--claude)}
+.toast.show{display:flex}
+.toast button{color:var(--accent);font-weight:600}
+.hud{display:none}
+.app.run .hud,.app.present .hud{display:flex}
+.hud{left:14px;top:14px;padding:10px 16px;gap:22px}
+.hud div{display:flex;flex-direction:column}
+.hud small{color:var(--ink-3);font-size:11.5px}
+.hud b{font-size:20px;font-weight:700}
+.app.present .hud{left:28px;top:28px;padding:18px 26px;gap:36px}
+.app.present .hud b{font-size:34px}
+.brand{display:none;right:28px;top:28px;padding:14px 20px;font-weight:700;color:var(--ink-3)}
+.app.present .brand{display:block}
+.exitp{display:none;right:28px;bottom:28px;padding:10px 16px;font-weight:600}
+.app.present .exitp{display:block}
+.droptarget{outline:3px dashed var(--accent);outline-offset:-10px}
+/* ---------- inspector ---------- */
+.insp-head{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.insp-head .thumb{width:44px;height:44px;border-radius:10px;background:var(--panel-2);display:grid;place-items:center;font-size:20px}
+.insp-head b{display:block;font-size:15px}.insp-head span{color:var(--ink-3);font-size:12.5px}
+.field{margin-bottom:11px}
+.field label{display:block;font-size:12px;color:var(--ink-3);margin-bottom:4px}
+.field .in{display:flex;align-items:center;border:1px solid var(--line);border-radius:9px;background:var(--panel-2);padding:0 10px;height:34px}
+.field .in input,.field .in select{flex:1;width:0;border:0;background:none;font:inherit;color:var(--ink);outline:none;min-width:0}
+.field .in em{font-style:normal;color:var(--ink-3);font-size:12.5px}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+.meter{height:8px;border-radius:99px;background:var(--panel-2);overflow:hidden;border:1px solid var(--line)}
+.meter i{display:block;height:100%;background:var(--ok)}
+.adv{margin-top:6px;border-top:1px solid var(--line);padding-top:10px}
+.adv summary{cursor:pointer;color:var(--ink-2);font-weight:600;font-size:13px;list-style:none}
+.adv summary::before{content:"▸ ";color:var(--ink-3)}
+.adv[open] summary::before{content:"▾ "}
+.note{padding:10px 12px;border-radius:10px;font-size:12.5px;margin-bottom:10px}
+.note.ok{background:var(--ok-soft);color:#11683f}.note.warn{background:var(--warn-soft);color:#8a5a0f}.note.bad{background:var(--bad-soft);color:#9b2c2c}
+.note.claude{background:var(--claude-soft);color:#8f4027}
+.ask{display:flex;gap:6px;margin-top:6px}
+.ask input{flex:1;border:1px solid var(--line);border-radius:9px;padding:8px 10px;font:inherit;background:var(--panel)}
+.ask button{background:var(--claude);color:#fff;border-radius:9px;padding:0 12px;font-weight:700}
+/* ---------- bottom strip ---------- */
+.bottom{background:var(--panel);border-top:1px solid var(--line);padding:10px 14px;min-height:118px}
+.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;min-height:92px;align-items:stretch}
+.card{flex:0 0 156px;border:1px solid var(--line);border-radius:11px;padding:9px 10px;background:var(--panel);cursor:grab;position:relative;user-select:none;transition:border-color .15s, transform .15s}
+.card:hover{border-color:var(--line-2)}
+.card.sel{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.card.warn{border-color:var(--warn);background:var(--warn-soft)}
+.card .n{position:absolute;top:8px;right:9px;font-size:11px;color:var(--ink-3);font-weight:700}
+.card .t{display:flex;align-items:center;gap:7px;font-weight:600;font-size:13px}
+.card .t i{font-style:normal;width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-size:12px}
+.card p{margin:6px 0 0;font-size:12px;color:var(--ink-2)}
+.card.new{animation:pop .35s ease}
+@keyframes pop{from{transform:scale(.85);opacity:0}to{transform:none;opacity:1}}
+.card.ghost{border-style:dashed;color:var(--ink-3);display:grid;place-items:center;cursor:default}
+.strip-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.strip-head b{font-size:13px}.strip-head span{color:var(--ink-3);font-size:12.5px}
+.timeline{display:none}
+.app.run .timeline{display:block}.app.run .strip,.app.run .strip-head.prog{display:none}
+.tl{position:relative;height:46px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line);margin-top:6px;cursor:pointer}
+.tl .seg{position:absolute;top:8px;bottom:8px;border-radius:6px;font-size:11px;color:#fff;display:flex;align-items:center;padding-left:6px;overflow:hidden;white-space:nowrap}
+.tl .head{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--ink)}
+.tl .head::before{content:"";position:absolute;top:-4px;left:-5px;width:12px;height:12px;border-radius:50%;background:var(--ink)}
+.speed{display:flex;gap:4px}
+.speed button{padding:3px 9px;border-radius:7px;border:1px solid var(--line);font-size:12px;color:var(--ink-2)}
+.speed button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+/* ---------- design notes ---------- */
+.notes{position:fixed;right:300px;top:66px;width:300px;max-height:calc(100% - 200px);overflow:auto;padding:14px 16px;background:#fffdf6;border:1px solid #efe3b8;border-radius:12px;box-shadow:var(--shadow);font-size:12.5px;display:none;z-index:5}
+.notes.show{display:block}
+.notes h4{margin:0 0 6px;font-size:13px}
+.notes ol{margin:0;padding-left:18px}.notes li{margin-bottom:6px;color:var(--ink-2)}
+.notes .x{position:absolute;right:8px;top:6px;color:var(--ink-3)}
+</style>
+</head>
+<body>
+<div class="app build" id="app">
+  <!-- ======================= TOP BAR ======================= -->
+  <header class="top">
+    <div class="logo"><i>◆</i>CellSim</div>
+    <nav class="modes" id="modes">
+      <button data-mode="build" class="on">Build</button>
+      <button data-mode="program">Program</button>
+      <button data-mode="run">Run</button>
+      <button data-mode="present">Present</button>
+    </nav>
+    <div class="cellname">Carton palletizing · UR10e <small>saved</small></div>
+    <div class="spacer"></div>
+    <div class="claudepill" title="Claude can build and change this cell through MCP"><b></b>Claude connected</div>
+    <button class="iconbtn" title="Undo (Ctrl+Z)" id="undo">↶</button>
+    <button class="iconbtn" title="Redo (Ctrl+Y)">↷</button>
+    <button class="iconbtn" title="Share / export (HTML, gallery link, video, URScript)">⤴</button>
+    <button class="iconbtn" title="Show design notes" id="notesbtn">ⓘ</button>
+    <button class="play" id="playbtn">▶ Play</button>
+  </header>
+
+  <div class="main">
+    <!-- ======================= LEFT ======================= -->
+    <aside class="side" id="left"></aside>
+
+    <!-- ======================= VIEWPORT ======================= -->
+    <section class="viewport" id="vp">
+      <svg id="scene"></svg>
+      <div class="float status" id="status"></div>
+      <div class="float viewtools">
+        <button title="Fit cell">⤢</button><button title="Top view">⊤</button><button title="Front view">▭</button><button title="Measure">📏</button>
+      </div>
+      <div class="float hud" id="hud">
+        <div><small>Cycle time</small><b id="h-cycle">7.8 s</b></div>
+        <div><small>Throughput</small><b id="h-thr">462 /h</b></div>
+        <div><small>Payload used</small><b>68 %</b></div>
+        <div><small>Placed</small><b id="h-placed">0 / 24</b></div>
+      </div>
+      <div class="float brand">YOUR LOGO</div>
+      <button class="float exitp" id="exitp">Exit presenter · Esc</button>
+      <div class="float hint" id="hint"></div>
+      <div class="float toast" id="toast"><span id="toasttext"></span><button id="toastundo">Undo</button></div>
+    </section>
+
+    <!-- ======================= RIGHT ======================= -->
+    <aside class="side right" id="right"></aside>
+  </div>
+
+  <!-- ======================= BOTTOM ======================= -->
+  <footer class="bottom" id="bottom">
+    <div class="strip-head prog"><b>Program</b><span id="stripinfo">Drag blocks here · drag cards to reorder · click a card to see it in 3D</span></div>
+    <div class="strip" id="strip"></div>
+    <div class="timeline">
+      <div class="strip-head"><b>Cycle timeline</b><span>click to scrub</span><div class="spacer"></div>
+        <div class="speed" id="speed"><button>¼×</button><button>½×</button><button class="on">1×</button><button>2×</button><button>4×</button></div></div>
+      <div class="tl" id="tl"></div>
+    </div>
+  </footer>
+</div>
+
+<div class="notes" id="notes"><button class="x" id="notesx">✕</button><div id="notesbody"></div></div>
+
+<script>
+/* ==========================================================================
+   Mockup only: a 2.5D drawing stands in for the MuJoCo viewport. The robot
+   uses a simple planar IK so "grab the tool and drag" behaves like the real
+   thing (green / amber / red reach feedback).
+   ========================================================================== */
+const $ = s => document.querySelector(s);
+const app = $("#app"), svg = $("#scene");
+const NS = "http://www.w3.org/2000/svg";
+let mode = "build";
+
+/* ---------- world + projection (Z up, metres) ---------- */
+const S = 150, C30 = Math.cos(Math.PI / 6), S30 = 0.5;
+let OX = 0, OY = 0;
+const P = (x, y, z) => [OX + (x - y) * C30 * S, OY + (x + y) * S30 * S - z * S];
+const unP = (sx, sy, z) => { const a = (sx - OX) / (C30 * S), b = (sy - OY + z * S) / (S30 * S); return [(a + b) / 2, (b - a) / 2]; };
+
+const world = {
+  objects: [
+    { id: "ped", kind: "pedestal", name: "Pedestal", x: 0, y: 0, z: 0, sx: .4, sy: .4, sz: .6, col: "#3b4350" },
+    { id: "conv", kind: "conveyor", name: "Infeed conveyor", x: -.3, y: .82, z: 0, sx: 1.9, sy: .45, sz: .72, col: "#7b8794" },
+    { id: "pal", kind: "pallet", name: "EUR pallet", x: .74, y: -.28, z: 0, sx: .8, sy: 1.2, sz: .144, col: "#c9a46b" },
+  ],
+  cartons: [],          // stacked on the pallet (Run mode)
+  carton: { x: .42, y: .82, z: .72 },  // on the conveyor
+};
+const ROBOT = { x: 0, y: 0, z: .6, reach: 1.30, d1: .18, a2: .68, a3: .64, wrist: .25 };
+const HOME = { x: .62, y: -.12, z: 1.05 };   // reads well in the isometric view
+let tool = { ...HOME };   // TCP target
+let program = [];
+let selected = null, selCard = -1, ghost = null, playing = false, simT = 0, placed = 0;
+
+/* ---------- IK (yaw + planar 2-link to the wrist, tool pointing down) ---------- */
+function ik(t) {
+  const dx = t.x - ROBOT.x, dy = t.y - ROBOT.y, r = Math.hypot(dx, dy), yaw = Math.atan2(dy, dx);
+  const wz = t.z + ROBOT.wrist - (ROBOT.z + ROBOT.d1), wr = r;
+  const d = Math.hypot(wr, wz), a2 = ROBOT.a2, a3 = ROBOT.a3;
+  const reachFrac = d / (a2 + a3);
+  if (d > a2 + a3 - 1e-3 || d < Math.abs(a2 - a3) + .05 || t.z < .05) return { ok: false, reachFrac, yaw };
+  const c3 = (d * d - a2 * a2 - a3 * a3) / (2 * a2 * a3), q3 = -Math.acos(Math.max(-1, Math.min(1, c3)));
+  const q2 = Math.atan2(wz, wr) - Math.atan2(a3 * Math.sin(q3), a2 + a3 * Math.cos(q3));
+  return { ok: true, yaw, q2, q3, reachFrac };
+}
+function fkPoints(sol, t) {
+  const b = [ROBOT.x, ROBOT.y, ROBOT.z], cy = Math.cos(sol.yaw), sy = Math.sin(sol.yaw);
+  const sh = [b[0], b[1], b[2] + ROBOT.d1];
+  const el = [sh[0] + cy * ROBOT.a2 * Math.cos(sol.q2), sh[1] + sy * ROBOT.a2 * Math.cos(sol.q2), sh[2] + ROBOT.a2 * Math.sin(sol.q2)];
+  const q23 = sol.q2 + sol.q3;
+  const wr = [el[0] + cy * ROBOT.a3 * Math.cos(q23), el[1] + sy * ROBOT.a3 * Math.cos(q23), el[2] + ROBOT.a3 * Math.sin(q23)];
+  return [b, sh, el, wr, [t.x, t.y, t.z]];
+}
+function reachState(t) {
+  const s = ik(t);
+  if (!s.ok) return { s, level: "bad", msg: t.z < .05 ? "Below the floor" : s.reachFrac > 1 ? `Out of reach by ${Math.round((s.reachFrac - 1) * (ROBOT.a2 + ROBOT.a3) * 1000)} mm — move the pallet closer or add a rail` : "Too close to the base" };
+  if (s.reachFrac > .93) return { s, level: "warn", msg: "Reachable, but near the edge of the envelope (slow, near singular)" };
+  return { s, level: "ok", msg: "Reachable · good posture" };
+}
+
+/* ---------- drawing ---------- */
+function el(tag, attrs, parent = svg) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; }
+function shade(hex, f) { const n = parseInt(hex.slice(1), 16); const c = [n >> 16, (n >> 8) & 255, n & 255].map(v => Math.max(0, Math.min(255, Math.round(v * f)))); return `rgb(${c})`; }
+function prism(g, x, y, z, sx, sy, sz, col, attrs = {}) {
+  const x0 = x - sx / 2, x1 = x + sx / 2, y0 = y - sy / 2, y1 = y + sy / 2, z1 = z + sz;
+  const pts = a => a.map(p => P(...p).join(",")).join(" ");
+  el("polygon", { points: pts([[x0, y1, z], [x1, y1, z], [x1, y1, z1], [x0, y1, z1]]), fill: shade(col, .78), ...attrs }, g);
+  el("polygon", { points: pts([[x1, y0, z], [x1, y1, z], [x1, y1, z1], [x1, y0, z1]]), fill: shade(col, .9), ...attrs }, g);
+  el("polygon", { points: pts([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]), fill: shade(col, 1.06), ...attrs }, g);
+}
+function shadow(g, x, y, sx, sy) {
+  const pts = [[x - sx / 2, y - sy / 2], [x + sx / 2, y - sy / 2], [x + sx / 2 + .12, y + sy / 2 + .12], [x - sx / 2 + .12, y + sy / 2 + .12]];
+  el("polygon", { points: pts.map(p => P(p[0], p[1], 0).join(",")).join(" "), fill: "rgba(30,40,55,.10)" }, g);
+}
+function floorGrid() {
+  const g = el("g", {});
+  for (let i = -3; i <= 4; i += .5) {
+    el("line", { x1: P(i, -3, 0)[0], y1: P(i, -3, 0)[1], x2: P(i, 3.5, 0)[0], y2: P(i, 3.5, 0)[1], stroke: "#d3d8df", "stroke-width": i % 1 ? .6 : 1 }, g);
+    el("line", { x1: P(-3, i, 0)[0], y1: P(-3, i, 0)[1], x2: P(4, i, 0)[0], y2: P(4, i, 0)[1], stroke: "#d3d8df", "stroke-width": i % 1 ? .6 : 1 }, g);
+  }
+}
+function drawRobot(g, t, style) {
+  const st = reachState(t);
+  let sol = st.s;
+  if (!sol.ok) { // draw stretched toward the target for feedback
+    const k = .999 * (ROBOT.a2 + ROBOT.a3) / Math.hypot(Math.hypot(t.x - ROBOT.x, t.y - ROBOT.y), t.z + ROBOT.wrist - ROBOT.z - ROBOT.d1);
+    const tt = { x: ROBOT.x + (t.x - ROBOT.x) * Math.min(1, k), y: ROBOT.y + (t.y - ROBOT.y) * Math.min(1, k), z: Math.max(.1, ROBOT.z + ROBOT.d1 - ROBOT.wrist + (t.z + ROBOT.wrist - ROBOT.z - ROBOT.d1) * Math.min(1, k)) };
+    sol = ik(tt); if (!sol.ok) return st; t = tt;
+  }
+  const pts = fkPoints(sol, t).map(p => P(...p));
+  const ghostCol = { ok: "#1a9e5f", warn: "#c7811a", bad: "#d64545" }[st.level];
+  const link = style === "ghost" ? { stroke: ghostCol, op: .38 } : { stroke: "#dfe3e8", op: 1 };
+  const joint = style === "ghost" ? ghostCol : "#5aa2d8";
+  for (let i = 0; i < 4; i++) {
+    el("line", { x1: pts[i][0], y1: pts[i][1], x2: pts[i + 1][0], y2: pts[i + 1][1], stroke: style === "ghost" ? link.stroke : "#2a313b", "stroke-width": i === 3 ? 13 : 22, "stroke-linecap": "round", opacity: link.op }, g);
+    if (style !== "ghost") el("line", { x1: pts[i][0], y1: pts[i][1], x2: pts[i + 1][0], y2: pts[i + 1][1], stroke: link.stroke, "stroke-width": i === 3 ? 8 : 16, "stroke-linecap": "round" }, g);
+  }
+  [1, 2, 3].forEach(i => el("circle", { cx: pts[i][0], cy: pts[i][1], r: 13, fill: joint, opacity: style === "ghost" ? .45 : 1, stroke: style === "ghost" ? "none" : "#2a313b", "stroke-width": 3 }, g));
+  // vacuum gripper
+  const tp = pts[4];
+  el("rect", { x: tp[0] - 16, y: tp[1] - 6, width: 32, height: 10, rx: 3, fill: style === "ghost" ? ghostCol : "#2a313b", opacity: style === "ghost" ? .45 : 1 }, g);
+  return st;
+}
+function render() {
+  const r = svg.getBoundingClientRect();
+  OX = r.width * .43; OY = r.height * .42;
+  svg.innerHTML = "";
+  floorGrid();
+  const g = el("g", {});
+  const objs = [...world.objects].sort((a, b) => (a.x + a.y) - (b.x + b.y));
+  for (const o of objs) {
+    shadow(g, o.x, o.y, o.sx, o.sy);
+    const og = el("g", { class: "obj", "data-id": o.id, style: "cursor:pointer" }, g);
+    if (o.kind === "conveyor") {
+      prism(og, o.x, o.y, 0, o.sx * .96, o.sy * .7, o.sz - .06, "#5b6470");
+      prism(og, o.x, o.y, o.sz - .06, o.sx, o.sy, .06, "#3a414b");
+      for (let i = -o.sx / 2 + .1; i < o.sx / 2; i += .16) { const a = P(o.x + i, o.y - o.sy / 2, o.sz), b = P(o.x + i, o.y + o.sy / 2, o.sz); el("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: "#596270", "stroke-width": 1.2 }, og); }
+    } else if (o.kind === "pallet") {
+      prism(og, o.x, o.y, 0, o.sx, o.sy, o.sz, o.col);
+      for (let i = -1; i <= 1; i++) { const a = P(o.x - o.sx / 2, o.y + i * o.sy * .4, o.sz), b = P(o.x + o.sx / 2, o.y + i * o.sy * .4, o.sz); el("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: "#a9844e", "stroke-width": 2 }, og); }
+    } else if (o.kind === "robot-drop") {
+      prism(og, o.x, o.y, 0, .18, .18, .25, "#5aa2d8");
+    } else {
+      prism(og, o.x, o.y, o.z, o.sx, o.sy, o.sz, o.col);
+    }
+    if (selected === o.id) {
+      const a = P(o.x - o.sx / 2, o.y - o.sy / 2, 0), b = P(o.x + o.sx / 2, o.y + o.sy / 2, 0), c = P(o.x + o.sx / 2, o.y - o.sy / 2, 0), d = P(o.x - o.sx / 2, o.y + o.sy / 2, 0);
+      el("polygon", { points: [a, c, b, d].map(p => p.join(",")).join(" "), fill: "none", stroke: "#1f6feb", "stroke-width": 2.5, "stroke-dasharray": "6 4" }, g);
+    }
+  }
+  // stacked cartons on the pallet
+  const pal = world.objects.find(o => o.id === "pal");
+  world.cartons.forEach(c => prism(g, pal.x + c.x, pal.y + c.y, pal.sz + c.z, .38, .28, .22, "#c79a62", { stroke: "#a9824f", "stroke-width": .6 }));
+  // carton on the conveyor (or carried)
+  const cc = world.carton;
+  const cg = el("g", { class: "obj", "data-id": "carton", style: "cursor:pointer" }, g);
+  prism(cg, cc.x, cc.y, cc.z, .38, .28, .22, "#d3a56b", { stroke: "#a9824f", "stroke-width": .6 });
+  if (selected === "carton") { const p = P(cc.x, cc.y, cc.z + .22); el("circle", { cx: p[0], cy: p[1], r: 26, fill: "none", stroke: "#1f6feb", "stroke-width": 2.5, "stroke-dasharray": "6 4" }, g); }
+  // robot base + pedestal sits under robot
+  prism(g, ROBOT.x, ROBOT.y, ROBOT.z, .2, .2, .1, "#2a313b");
+  // program waypoint markers + path (Program mode)
+  if (mode === "program" && program.length) {
+    const wps = program.filter(c => c.wp).map(c => c.wp);
+    if (wps.length > 1) el("polyline", { points: wps.map(w => P(w.x, w.y, w.z).join(",")).join(" "), fill: "none", stroke: "#1f6feb", "stroke-width": 2, "stroke-dasharray": "5 5", opacity: .7 }, g);
+    program.forEach((c, i) => {
+      if (!c.wp) return;
+      const p = P(c.wp.x, c.wp.y, c.wp.z), on = i === selCard;
+      el("circle", { cx: p[0], cy: p[1], r: on ? 13 : 10, fill: c.warn ? "#c7811a" : on ? "#1f6feb" : "#fff", stroke: c.warn ? "#c7811a" : "#1f6feb", "stroke-width": 2.5 }, g);
+      const t = el("text", { x: p[0], y: p[1] + 4, "text-anchor": "middle", "font-size": 11, "font-weight": 700, fill: on || c.warn ? "#fff" : "#1f6feb" }, g); t.textContent = i + 1;
+    });
+  }
+  // ghost (dragging) then the real robot
+  if (ghost) drawRobot(g, ghost, "ghost");
+  const st = drawRobot(g, tool, "real");
+  // tool handle (Program mode): the thing you grab
+  if (mode === "program") {
+    const p = P(tool.x, tool.y, tool.z);
+    const h = el("g", { id: "toolhandle", style: "cursor:grab" }, g);
+    el("circle", { cx: p[0], cy: p[1] - 2, r: 22, fill: "rgba(31,111,235,.12)", stroke: "#1f6feb", "stroke-width": 2 }, h);
+    el("path", { d: `M${p[0] - 30} ${p[1] - 2} l8 -5 v10z M${p[0] + 30} ${p[1] - 2} l-8 -5 v10z`, fill: "#1f6feb" }, h);
+    // rotation ring
+    el("ellipse", { cx: p[0], cy: p[1] + 8, rx: 38, ry: 16, fill: "none", stroke: "#1f6feb", "stroke-width": 1.5, "stroke-dasharray": "3 4", opacity: .7 }, h);
+  }
+  return st;
+}
+
+/* ---------- panels per mode ---------- */
+const tileSVG = {
+  robot: '<svg viewBox="0 0 100 60"><rect x="40" y="44" width="20" height="10" rx="2" fill="#2a313b"/><path d="M50 44 L46 22 L72 14 L76 26" stroke="#2a313b" stroke-width="9" fill="none" stroke-linecap="round"/><path d="M50 44 L46 22 L72 14 L76 26" stroke="#dfe3e8" stroke-width="5" fill="none" stroke-linecap="round"/><circle cx="46" cy="22" r="5" fill="#5aa2d8"/><circle cx="72" cy="14" r="5" fill="#5aa2d8"/></svg>',
+  grip: '<svg viewBox="0 0 100 60"><rect x="30" y="14" width="40" height="12" rx="3" fill="#2a313b"/><rect x="34" y="26" width="8" height="14" fill="#5b6470"/><rect x="58" y="26" width="8" height="14" fill="#5b6470"/><ellipse cx="38" cy="42" rx="7" ry="3" fill="#1f6feb"/><ellipse cx="62" cy="42" rx="7" ry="3" fill="#1f6feb"/></svg>',
+  jaw: '<svg viewBox="0 0 100 60"><rect x="38" y="10" width="24" height="16" rx="3" fill="#2a313b"/><rect x="36" y="26" width="7" height="22" rx="2" fill="#5b6470"/><rect x="57" y="26" width="7" height="22" rx="2" fill="#5b6470"/></svg>',
+  carton: '<svg viewBox="0 0 100 60"><polygon points="30,24 56,16 74,24 48,32" fill="#e0b47c"/><polygon points="30,24 48,32 48,50 30,42" fill="#b88a55"/><polygon points="48,32 74,24 74,42 48,50" fill="#c99b63"/></svg>',
+  bag: '<svg viewBox="0 0 100 60"><path d="M28 30 Q50 16 72 30 Q76 44 50 50 Q24 44 28 30z" fill="#e8dcc0" stroke="#bfae86"/></svg>',
+  pallet: '<svg viewBox="0 0 100 60"><polygon points="22,34 54,24 80,32 48,42" fill="#d6b27a"/><polygon points="22,34 48,42 48,48 22,40" fill="#b08a52"/><polygon points="48,42 80,32 80,38 48,48" fill="#c39b62"/></svg>',
+  conv: '<svg viewBox="0 0 100 60"><polygon points="14,30 66,16 86,24 34,38" fill="#5b6470"/><polygon points="14,30 34,38 34,46 14,38" fill="#3a414b"/><polygon points="34,38 86,24 86,32 34,46" fill="#4a525d"/></svg>',
+  rail: '<svg viewBox="0 0 100 60"><rect x="44" y="8" width="12" height="44" rx="2" fill="#7b8794"/><rect x="38" y="22" width="24" height="10" rx="2" fill="#1f6feb"/></svg>',
+  cad: '<svg viewBox="0 0 100 60"><rect x="30" y="12" width="40" height="36" rx="4" fill="none" stroke="#7b8794" stroke-dasharray="4 3"/><text x="50" y="35" text-anchor="middle" font-size="11" fill="#7b8794" font-weight="700">STEP</text></svg>',
+};
+const library = [
+  ["robot", "UR10e", "12.5 kg · 1300 mm", "robot"], ["robot", "UR20", "20 kg · 1750 mm", "robot"],
+  ["robot", "UR30", "30 kg · 1300 mm", "robot"], ["robot", "UR5e", "5 kg · 850 mm", "robot"],
+  ["grip", "Vacuum pad", "2 zones · 1.8 kg", "gripper"], ["jaw", "2-finger", "Robotiq 2F-85", "gripper"],
+  ["carton", "Carton", "400×300×250 · 12 kg", "part"], ["bag", "Bag", "25 kg sack", "part"],
+  ["pallet", "EUR pallet", "1200×800", "pallet"], ["conv", "Conveyor", "2 m belt", "conveyor"],
+  ["rail", "Lift column", "900 mm stroke", "rail"], ["cad", "Import CAD…", "STEP · STL · OBJ", "cad"],
+];
+const blocks = [
+  ["🟦", "#e8f0fe", "Move", "free · straight · smooth"], ["🟩", "#e3f6ec", "Pick", "approach · grip · retract"],
+  ["🟥", "#fde8e8", "Place", "approach · release · retract"], ["⏱", "#f1f3f5", "Wait", "time · sensor · signal"],
+  ["🔁", "#f1f3f5", "Repeat", "loop N times / forever"], ["📦", "#fdf2df", "Palletize", "pattern · layers"],
+  ["↕", "#f1f3f5", "Move rail", "7th axis"], ["📡", "#f1f3f5", "Signal", "talk to other robots"],
+];
+function leftPanel() {
+  const L = $("#left");
+  if (mode === "build") {
+    L.innerHTML = `<div class="sec"><input class="search" placeholder="Search library…">
+      <div class="chips"><span class="chip on">All</span><span class="chip">Robots</span><span class="chip">Grippers</span><span class="chip">Parts</span><span class="chip">Pallets</span><span class="chip">Equipment</span></div></div>
+      <div class="sec" style="padding-top:0"><h3>Drag into the cell</h3><div class="tiles">${library.map((t, i) =>
+        `<div class="tile" draggable="true" data-lib="${i}">${tileSVG[t[0]]}<b>${t[1]}</b><span>${t[2]}</span></div>`).join("")}</div></div>`;
+    L.querySelectorAll(".tile").forEach(t => t.addEventListener("dragstart", e => { e.dataTransfer.setData("lib", t.dataset.lib); }));
+  } else if (mode === "program") {
+    L.innerHTML = `<div class="sec"><button class="bigaction" id="pp3">✨ Pick &amp; place in 3 clicks</button>
+      <h3>Blocks · drag onto the program</h3>${blocks.map((b, i) =>
+        `<div class="block" draggable="true" data-block="${i}"><div class="ic" style="background:${b[1]}">${b[0]}</div><div><b>${b[2]}</b><span>${b[3]}</span></div></div>`).join("")}
+      <h3 style="margin-top:16px">Start from a template</h3>
+      <button class="tmpl">Pick &amp; place</button><button class="tmpl">Palletize</button><button class="tmpl">Depalletize</button><button class="tmpl">Machine tending</button><button class="tmpl">Two-robot hand-off</button></div>`;
+    L.querySelectorAll(".block").forEach(b => b.addEventListener("dragstart", e => e.dataTransfer.setData("block", b.dataset.block)));
+    $("#pp3").onclick = startPP3;
+  } else {
+    L.innerHTML = `<div class="sec"><h3>Run</h3>
+      <div class="note ok">✓ No collisions · all 24 places reachable</div>
+      <div class="note warn">⚠ Layer 6 is within 40 mm of the reach limit — consider a 200 mm higher pedestal.</div>
+      <h3 style="margin-top:14px">Show</h3>
+      <label style="display:block;margin:6px 0"><input type="checkbox" checked> Robot path</label>
+      <label style="display:block;margin:6px 0"><input type="checkbox"> Reach envelope</label>
+      <label style="display:block;margin:6px 0"><input type="checkbox" checked> Contact forces</label>
+      <h3 style="margin-top:14px">Record</h3><button class="tmpl">⏺ Record MP4</button><button class="tmpl">⤴ Export to browser / gallery</button></div>`;
+  }
+}
+function rightPanel() {
+  const R = $("#right");
+  const claudeBox = `<div class="sec" style="border-top:1px solid var(--line)"><h3>Ask Claude</h3>
+    <div class="note claude">Claude uses the same commands as this UI — every change shows up here and can be undone.</div>
+    <div class="ask"><input id="askin" placeholder="e.g. add a second pallet on the left"><button id="askbtn">↑</button></div></div>`;
+  if (mode === "program" && selCard >= 0 && program[selCard]) {
+    const c = program[selCard];
+    R.innerHTML = `<div class="sec"><div class="insp-head"><div class="thumb">${c.icon}</div><div><b>${c.title}</b><span>Step ${selCard + 1} of ${program.length}</span></div></div>
+      ${c.warn ? `<div class="note warn">⚠ ${c.warn}<br><button style="color:var(--accent);font-weight:600;margin-top:4px" id="fixit">Fix: move 120 mm closer</button></div>` : ""}
+      <div class="field"><label>Motion</label><div class="in"><select><option>Straight line</option><option>Free (fastest)</option><option>Smooth</option></select></div></div>
+      <div class="row2"><div class="field"><label>Speed</label><div class="in"><input value="100"><em>%</em></div></div>
+      <div class="field"><label>Approach</label><div class="in"><input value="120"><em>mm</em></div></div></div>
+      <details class="adv"><summary>Advanced</summary><div style="margin-top:10px" class="row2">
+        <div class="field"><label>X</label><div class="in"><input value="${Math.round((c.wp?.x || 0) * 1000)}"><em>mm</em></div></div>
+        <div class="field"><label>Y</label><div class="in"><input value="${Math.round((c.wp?.y || 0) * 1000)}"><em>mm</em></div></div>
+        <div class="field"><label>Z</label><div class="in"><input value="${Math.round((c.wp?.z || 0) * 1000)}"><em>mm</em></div></div>
+        <div class="field"><label>Blend</label><div class="in"><input value="20"><em>mm</em></div></div></div>
+        <div class="field"><label>Relative to</label><div class="in"><select><option>${c.rel || "Cell"}</option><option>Cell</option></select></div></div></details></div>` + claudeBox;
+    const fx = $("#fixit"); if (fx) fx.onclick = () => { c.warn = null; c.wp.x -= .12; toast("Moved waypoint 120 mm closer"); refresh(); };
+  } else if (mode === "program") {
+    R.innerHTML = `<div class="sec"><div class="insp-head"><div class="thumb">🦾</div><div><b>UR10e</b><span>Grab the blue tool handle and drag</span></div></div>
+      <div class="note" id="reachnote"></div>
+      <div class="field"><label>Payload used (gripper + carton)</label><div class="meter"><i style="width:68%"></i></div><span style="font-size:12px;color:var(--ink-3)">8.5 kg of 12.5 kg</span></div>
+      <details class="adv"><summary>Joints</summary><div style="margin-top:8px;font-size:12.5px;color:var(--ink-2)">Base · Shoulder · Elbow · Wrist 1–3 sliders live here</div></details></div>` + claudeBox;
+  } else {
+    const o = world.objects.find(x => x.id === selected) || (selected === "carton" ? { name: "Carton 400×300×250", kind: "part" } : null);
+    if (!o) {
+      R.innerHTML = `<div class="sec"><div class="insp-head"><div class="thumb">▦</div><div><b>Cell</b><span>3 objects · 1 robot</span></div></div>
+        <div class="note ok">Select anything in the scene to edit it. Drag from the library to add more.</div>
+        <div class="field"><label>Cell name</label><div class="in"><input value="Carton palletizing · UR10e"></div></div>
+        <div class="field"><label>Grasp mode</label><div class="in"><select><option>Assisted (reliable demos)</option><option>Physical (engineering check)</option></select></div></div></div>` + claudeBox;
+    } else {
+      const isPart = o.kind === "part";
+      R.innerHTML = `<div class="sec"><div class="insp-head"><div class="thumb">${isPart ? "📦" : o.kind === "pallet" ? "▤" : o.kind === "conveyor" ? "⇉" : "▮"}</div><div><b>${o.name}</b><span>${o.kind}</span></div></div>
+        ${isPart ? `<div class="row2"><div class="field"><label>Weight</label><div class="in"><input value="12"><em>kg</em></div></div>
+          <div class="field"><label>Material</label><div class="in"><select><option>Cardboard</option><option>Plastic</option><option>Steel</option></select></div></div></div>
+          <div class="field"><label>Size</label><div class="in"><input value="400 × 300 × 250"><em>mm</em></div></div>
+          <div class="note ok">✓ Grasp point set on the top face (click the part to change)</div>`
+        : `<div class="field"><label>Size</label><div class="in"><input value="${Math.round(o.sx * 1000)} × ${Math.round(o.sy * 1000)} × ${Math.round(o.sz * 1000)}"><em>mm</em></div></div>
+          ${o.kind === "conveyor" ? `<div class="field"><label>Belt speed</label><div class="in"><input value="0.25"><em>m/s</em></div></div><div class="field"><label>Feeds</label><div class="in"><select><option>Carton 400×300×250</option></select></div></div>` : ""}
+          <div class="note ok">Drag it in the scene — it snaps to the floor grid and shows distances to neighbours.</div>`}
+        <details class="adv"><summary>Advanced</summary><div style="margin-top:10px" class="row2">
+          <div class="field"><label>X</label><div class="in"><input value="${Math.round((o.x || 0) * 1000)}"><em>mm</em></div></div>
+          <div class="field"><label>Y</label><div class="in"><input value="${Math.round((o.y || 0) * 1000)}"><em>mm</em></div></div>
+          <div class="field"><label>Rotation</label><div class="in"><input value="0"><em>°</em></div></div>
+          <div class="field"><label>Friction</label><div class="in"><input value="0.6"></div></div></div></details></div>` + claudeBox;
+    }
+  }
+  const ab = $("#askbtn");
+  if (ab) ab.onclick = () => { const v = $("#askin").value || "add a second pallet on the left"; claudeDoes(v); };
+}
+function strip() {
+  const S_ = $("#strip");
+  S_.innerHTML = program.map((c, i) => `<div class="card ${i === selCard ? "sel" : ""} ${c.warn ? "warn" : ""} ${c.fresh ? "new" : ""}" draggable="true" data-i="${i}">
+    <span class="n">${i + 1}</span><div class="t"><i style="background:${c.bg}">${c.icon}</i>${c.title}</div><p>${c.sub}</p></div>`).join("") +
+    `<div class="card ghost" id="dropcard">＋ drop a block</div>`;
+  program.forEach(c => c.fresh = false);
+  S_.querySelectorAll(".card[data-i]").forEach(cd => {
+    cd.onclick = () => { selCard = +cd.dataset.i; const w = program[selCard].wp; if (w) tool = { ...w }; refresh(); };
+    cd.addEventListener("dragstart", e => e.dataTransfer.setData("card", cd.dataset.i));
+    cd.addEventListener("dragover", e => e.preventDefault());
+    cd.addEventListener("drop", e => {
+      e.preventDefault(); e.stopPropagation();
+      const from = e.dataTransfer.getData("card"), blk = e.dataTransfer.getData("block"), to = +cd.dataset.i;
+      if (from !== "") { const [m] = program.splice(+from, 1); program.splice(to, 0, m); selCard = to; toast(`Moved “${m.title}”`); }
+      else if (blk !== "") { program.splice(to, 0, blockCard(+blk)); selCard = to; }
+      refresh();
+    });
+  });
+  S_.ondragover = e => e.preventDefault();
+  S_.ondrop = e => { const blk = e.dataTransfer.getData("block"); if (blk !== "") { program.push(blockCard(+blk)); selCard = program.length - 1; refresh(); } };
+  $("#stripinfo").textContent = program.length ? `${program.length} steps · est. cycle 7.8 s · drag cards to reorder · click a card to see it in 3D` : "Empty — click “Pick & place in 3 clicks”, drag in blocks, or drag the tool and press Space to add a waypoint";
+}
+function blockCard(i) {
+  const b = blocks[i];
+  return { icon: b[0], bg: b[1], title: b[2], sub: b[3], wp: b[2] === "Move" ? { ...tool } : null, fresh: true };
+}
+
+/* ---------- hints + status ---------- */
+function hint(h) { $("#hint").innerHTML = h; }
+function status(msg, level) { const s = $("#status"); if (!msg) { s.classList.remove("show"); return; } s.className = `float status show ${level}`; s.textContent = msg; }
+let toastTimer;
+function toast(msg, claude = false) {
+  const t = $("#toast"); $("#toasttext").innerHTML = (claude ? '<b style="color:var(--claude)">Claude</b> · ' : "") + msg;
+  t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 3800);
+}
+$("#toastundo").onclick = () => { $("#toast").classList.remove("show"); toast("Undone"); };
+$("#undo").onclick = () => toast("Undid the last change (Ctrl+Z)");
+
+/* ---------- 3-click pick & place ---------- */
+let pp3 = 0;
+function startPP3() { pp3 = 1; selCard = -1; status("Step 1 of 2 — click the part to pick", "accent"); hint("Click the <b>carton on the conveyor</b>."); }
+function pp3Click(id) {
+  if (pp3 === 1 && id === "carton") { pp3 = 2; selected = "carton"; status("Step 2 of 2 — click where it goes", "accent"); hint("Now click the <b>pallet</b>."); refresh(); return true; }
+  if (pp3 === 2 && id === "pal") {
+    pp3 = 0; selected = null; status(null);
+    const c = world.carton, pal = world.objects.find(o => o.id === "pal");
+    const above = (p, h) => ({ x: p.x, y: p.y, z: p.z + h });
+    const pick = { x: c.x, y: c.y, z: c.z + .22 }, place = { x: pal.x, y: pal.y + .3, z: pal.sz + .22 };
+    program = [
+      { icon: "🟦", bg: "#e8f0fe", title: "Move above part", sub: "free move · 120 mm above", wp: above(pick, .12), rel: "Carton" },
+      { icon: "🟩", bg: "#e3f6ec", title: "Pick carton", sub: "vacuum · both zones", wp: pick, rel: "Carton" },
+      { icon: "🟦", bg: "#e8f0fe", title: "Lift", sub: "straight up 250 mm", wp: above(pick, .25), rel: "Carton" },
+      { icon: "🟦", bg: "#e8f0fe", title: "Move above pallet", sub: "free move", wp: above(place, .3), rel: "EUR pallet" },
+      { icon: "🟥", bg: "#fde8e8", title: "Place on pallet", sub: "slot 1 · layer 1", wp: place, rel: "EUR pallet" },
+      { icon: "🟦", bg: "#e8f0fe", title: "Retract", sub: "straight up 250 mm", wp: above(place, .25), rel: "EUR pallet" },
+    ].map(c => ({ ...c, fresh: true }));
+    selCard = 4; tool = { ...program[4].wp };
+    toast("Created 6 steps: approach, pick, lift, travel, place, retract");
+    hint("Done. Click any card to see it in 3D · drag the tool to adjust · <b>Run</b> to watch it.");
+    refresh(); return true;
+  }
+  return false;
+}
+
+/* ---------- Claude demo ---------- */
+function claudeDoes(text) {
+  if (/pallet/i.test(text) && !world.objects.find(o => o.id === "pal2")) {
+    world.objects.push({ id: "pal2", kind: "pallet", name: "EUR pallet 2", x: -.95, y: -.45, z: 0, sx: .8, sy: 1.2, sz: .144, col: "#c9a46b" });
+    toast("added “EUR pallet 2” 950 mm left of the robot", true);
+  } else toast(`“${text}” — Claude would run the matching commands and show a preview`, true);
+  refresh();
+}
+
+/* ---------- scene interaction ---------- */
+let drag = null;
+svg.addEventListener("pointerdown", e => {
+  const handle = e.target.closest("#toolhandle");
+  if (handle && mode === "program") { drag = { kind: "tool", z: tool.z }; ghost = { ...tool }; svg.setPointerCapture(e.pointerId); return; }
+  const o = e.target.closest(".obj");
+  if (!o) { if (mode === "build") { selected = null; refresh(); } return; }
+  const id = o.dataset.id;
+  if (mode === "program") { if (pp3Click(id)) return; }
+  if (mode !== "build") return;
+  selected = id; refresh();
+  const obj = world.objects.find(x => x.id === id);
+  if (obj) { const r = svg.getBoundingClientRect(); const [wx, wy] = unP(e.clientX - r.left, e.clientY - r.top, 0); drag = { kind: "obj", obj, dx: obj.x - wx, dy: obj.y - wy }; svg.setPointerCapture(e.pointerId); }
+});
+svg.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const r = svg.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (drag.kind === "tool") {
+    if (e.shiftKey) { ghost.z = Math.max(.05, drag.z + (drag.sy0 ?? (drag.sy0 = sy)) / S - sy / S); }
+    else { const [x, y] = unP(sx, sy, ghost.z); ghost.x = Math.round(x * 100) / 100; ghost.y = Math.round(y * 100) / 100; }
+    const st = reachState(ghost); status(st.msg, st.level);
+    const n = $("#reachnote"); if (n) { n.className = `note ${st.level}`; n.textContent = st.msg; }
+    render();
+  } else if (drag.kind === "obj") {
+    const [x, y] = unP(sx, sy, 0);
+    drag.obj.x = Math.round((x + drag.dx) * 100) / 100; drag.obj.y = Math.round((y + drag.dy) * 100) / 100;
+    status(`x ${Math.round(drag.obj.x * 1000)} mm · y ${Math.round(drag.obj.y * 1000)} mm · snapped to 10 mm`, "accent");
+    render();
+  }
+});
+svg.addEventListener("pointerup", () => {
+  if (!drag) return;
+  if (drag.kind === "tool") {
+    const st = reachState(ghost);
+    if (st.level !== "bad") { tool = { ...ghost }; if (selCard >= 0 && program[selCard]?.wp) { program[selCard].wp = { ...tool }; program[selCard].warn = st.level === "warn" ? "Near the edge of the robot's reach" : null; } }
+    else toast("Not reachable — the tool stays where it was");
+    ghost = null;
+  } else toast(`Moved ${drag.obj.name} — Ctrl+Z to undo`);
+  drag = null; status(null); refresh();
+});
+// library → scene drop
+const vp = $("#vp");
+vp.addEventListener("dragover", e => { e.preventDefault(); vp.classList.add("droptarget"); });
+vp.addEventListener("dragleave", () => vp.classList.remove("droptarget"));
+vp.addEventListener("drop", e => {
+  e.preventDefault(); vp.classList.remove("droptarget");
+  const li = e.dataTransfer.getData("lib"); if (li === "") return;
+  const t = library[+li], r = svg.getBoundingClientRect(), [x, y] = unP(e.clientX - r.left, e.clientY - r.top, 0);
+  const id = "obj" + Date.now();
+  const kinds = { pallet: ["pallet", .8, 1.2, .144, "#c9a46b"], conveyor: ["conveyor", 1.6, .45, .72, "#7b8794"], part: ["box", .38, .28, .22, "#d3a56b"], rail: ["box", .25, .25, 1.2, "#7b8794"] };
+  const k = kinds[t[3]];
+  if (k) { world.objects.push({ id, kind: k[0], name: t[1], x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100, z: 0, sx: k[1], sy: k[2], sz: k[3], col: k[4] }); selected = id; toast(`Added ${t[1]} — snapped to the floor`); }
+  else if (t[3] === "gripper") toast(`Drop a gripper on the robot's flange to mount it (${t[1]} mounted)`);
+  else if (t[3] === "robot") toast(`${t[1]} — dropping on the existing robot swaps the model`);
+  else if (t[3] === "cad") toast("Opens the import dialog: units, weight, material, grasp points");
+  refresh();
+});
+addEventListener("keydown", e => {
+  if (e.key === "Escape") { if (mode === "present") setMode("run"); pp3 = 0; status(null); }
+  if (e.key === " " && mode === "program" && document.activeElement.tagName !== "INPUT") {
+    e.preventDefault(); program.push({ icon: "🟦", bg: "#e8f0fe", title: "Move here", sub: "waypoint taught by dragging", wp: { ...tool }, fresh: true }); selCard = program.length - 1; toast("Added a waypoint"); refresh();
+  }
+});
+
+/* ---------- Run mode: playback + timeline ---------- */
+const CYCLE = 7.8;
+const segs = [["Pick", 0, 1.6, "#1a9e5f"], ["Travel", 1.6, 3.6, "#1f6feb"], ["Place", 3.6, 5.0, "#d64545"], ["Return", 5.0, 7.0, "#1f6feb"], ["Wait infeed", 7.0, 7.8, "#9aa5b1"]];
+function buildTimeline() {
+  const tl = $("#tl");
+  tl.innerHTML = segs.map(s => `<div class="seg" style="left:${s[1] / CYCLE * 100}%;width:calc(${(s[2] - s[1]) / CYCLE * 100}% - 3px);background:${s[3]}">${s[0]}</div>`).join("") + `<div class="head" id="tlhead"></div>`;
+  tl.onclick = e => { const r = tl.getBoundingClientRect(); simT = (e.clientX - r.left) / r.width * CYCLE; poseAt(simT); render(); };
+}
+const lerp = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t });
+const ease = t => t < .5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+function poseAt(t) {
+  const pal = world.objects.find(o => o.id === "pal");
+  const n = placed % 24, layer = Math.floor(n / 6), k = n % 6;
+  const slot = { x: (k % 2 - .5) * .4, y: (Math.floor(k / 2) - 1) * .32, z: layer * .22 };
+  const pick = { x: .42, y: .82, z: .94 }, up = { x: .42, y: .82, z: 1.15 };
+  const place = { x: pal.x + slot.x, y: pal.y + slot.y, z: pal.sz + slot.z + .22 }, above = { ...place, z: place.z + .15 };
+  const home = { ...HOME, z: 1.2 };
+  let carry = false;
+  if (t < 1.6) { const u = t / 1.6; tool = u < .5 ? lerp(home, up, ease(u * 2)) : lerp(up, pick, ease((u - .5) * 2)); carry = u > .95; }
+  else if (t < 3.6) { const u = (t - 1.6) / 2; tool = u < .25 ? lerp(pick, up, ease(u * 4)) : lerp(up, above, ease((u - .25) / .75)); carry = true; }
+  else if (t < 5.0) { const u = (t - 3.6) / 1.4; tool = u < .6 ? lerp(above, place, ease(u / .6)) : lerp(place, above, ease((u - .6) / .4)); carry = u < .6; }
+  else { const u = Math.min(1, (t - 5) / 2); tool = lerp(above, home, ease(u)); }
+  world.carton = carry ? { x: tool.x, y: tool.y, z: tool.z - .22 } : (t >= 4.4 ? { x: .42 - .6 * Math.max(0, 1 - (t - 4.4) / 3.4), y: .82, z: .72 } : { x: .42, y: .82, z: .72 });
+  world.cartons = Array.from({ length: n + (t >= 4.4 ? 1 : 0) }, (_, i) => { const L = Math.floor(i / 6), K = i % 6; return { x: (K % 2 - .5) * .4, y: (Math.floor(K / 2) - 1) * .32, z: L * .22 }; });
+  const h = $("#tlhead"); if (h) h.style.left = `${t / CYCLE * 100}%`;
+  $("#h-placed").textContent = `${Math.min(24, world.cartons.length)} / 24`;
+}
+let last = 0, speed = 1;
+function loop(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (playing && (mode === "run" || mode === "present")) {
+    simT += dt * speed;
+    if (simT >= CYCLE) { simT -= CYCLE; placed++; }
+    poseAt(simT); render();
+  }
+  requestAnimationFrame(loop);
+}
+$("#speed").onclick = e => { if (e.target.tagName !== "BUTTON") return; [...$("#speed").children].forEach(b => b.classList.remove("on")); e.target.classList.add("on"); speed = { "¼×": .25, "½×": .5, "1×": 1, "2×": 2, "4×": 4 }[e.target.textContent]; };
+$("#playbtn").onclick = () => { if (mode !== "run" && mode !== "present") setMode("run"); playing = !playing; $("#playbtn").textContent = playing ? "⏸ Pause" : "▶ Play"; };
+$("#exitp").onclick = () => setMode("run");
+
+/* ---------- design notes for sign-off ---------- */
+const NOTES = {
+  build: ["The 3D scene is always the biggest thing on screen. Panels only help.", "Library on the left: drag a tile into the scene. Drops snap to the floor, table tops and a 10 mm grid, with distance labels while dragging.", "Click anything to select it; drag it to move it. One drag = one undo step.", "Inspector on the right shows only a few fields. Coordinates live under “Advanced”.", "“Ask Claude” runs the same commands as the UI — Claude's changes appear live with an Undo."],
+  program: ["Click “Pick & place in 3 clicks”: click the carton, then the pallet — six steps are generated.", "Grab the blue tool handle and drag. A ghost robot previews the pose: green = fine, amber = near the reach limit, red = can't get there (with the reason). Hold Shift to move up/down.", "Press Space to add a waypoint where the tool is.", "The program is a strip of cards in plain English. Drag blocks from the left onto it; drag cards to reorder.", "Click a card to jump the robot to it and edit it. Cards turn amber/red with a one-click fix."],
+  run: ["Play runs the program with physics. The HUD shows cycle time, throughput, payload and progress.", "The timeline shows where the time goes; click it to scrub.", "Speed buttons ¼× to 4×. Editing is locked so nothing moves by accident.", "Left panel: problems with suggested fixes, display toggles, record a video, export to the browser/gallery."],
+  present: ["Full-screen for customers: no panels, big numbers, your logo.", "Esc returns to Run mode."],
+};
+$("#notesbtn").onclick = () => $("#notes").classList.toggle("show");
+$("#notesx").onclick = () => $("#notes").classList.remove("show");
+
+/* ---------- mode switching ---------- */
+function setMode(m) {
+  mode = m; app.className = "app " + m;
+  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  pp3 = 0; status(null); ghost = null;
+  if (m === "build") { selected = null; hint('<b>Build:</b> drag items from the library into the cell · drag objects to move them · <kbd>Del</kbd> removes'); world.carton = { x: .42, y: .82, z: .72 }; }
+  if (m === "program") { hint('<b>Program:</b> grab the <b style="color:var(--accent)">blue tool handle</b> and drag (<kbd>Shift</kbd> = up/down) · <kbd>Space</kbd> adds a waypoint'); if (!program.length) tool = { ...HOME }; }
+  if (m === "run") { hint("<b>Run:</b> press Play · click the timeline to scrub"); buildTimeline(); poseAt(simT); }
+  if (m === "present") { buildTimeline(); poseAt(simT); if (!playing) $("#playbtn").click(); }
+  $("#notesbody").innerHTML = `<h4>${m[0].toUpperCase() + m.slice(1)} mode — design notes</h4><ol>${NOTES[m].map(n => `<li>${n}</li>`).join("")}</ol>`;
+  refresh();  requestAnimationFrame(render);   // re-centre after the layout change
+}
+document.querySelectorAll("#modes button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
+function refresh() {
+  leftPanel(); rightPanel(); strip();
+  const st = render();
+  const n = $("#reachnote"); if (n && st) { n.className = `note ${st.level}`; n.textContent = st.msg; }
+}
+addEventListener("resize", render);
+setMode("build");
+$("#notes").classList.add("show");
+requestAnimationFrame(t => { last = t; loop(t); });
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Industrial Robot Cell Simulator — Python 3.14 (Windows), pip install -r requirements.txt
+mujoco==4.0.0            # physics + native renderer (.mjb must match the browser's @mujoco/mujoco version)
+PySide6==6.12.0          # desktop UI
+PyOpenGL==3.1.10         # FBO blit from MuJoCo's off-screen buffer into Qt
+numpy==2.5.4
+websockets==17.4         # local API for Claude/MCP
+mcp==2.3.0               # MCP server (mcp 2.x: MCPServer, not FastMCP)
+pillow==13.0.0           # PNG encoding for headless renders
+trimesh==5.2.0           # meshes / CAD import (Phase 3)
+scipy==1.18.1            # trimesh normals, inertia
+fast-simplification      # mesh decimation for robot assets
+cadquery-ocp==8.0.1.1.0  # STEP import (Phase 3)
+coacd==1.0.14            # convex decomposition (Phase 3)
+pytest==9.2.0

@@ -1,0 +1,423 @@
+# Industrial Robot Cell Simulator — Project Plan (rev 3)
+
+A tool for building **UR robot cells for sales demos** on the **MuJoCo**
+physics engine. You drag robots, grippers, parts, pallets and conveyors into a
+cell, program the robot by **dragging and clicking**, and let real physics decide
+what happens to the parts. Cells are **built in a desktop app**, **shown in a
+browser** (as a file or a hosted gallery link), and **Claude can drive every
+feature** through MCP.
+
+The earlier **UR GUI Simulator** (`Desktop/UR GUI Sim/UR-GUI-Simulator`) was
+kinematic only and engineer-oriented. This project keeps its proven internals
+(kinematics, posture, singularity, palletizer, rail, URScript, meshes, MCP
+pattern, web export) but gets a new physics world and a **new, much simpler UI**.
+
+### Decisions made
+| Question | Answer |
+|---|---|
+| Platform | **Both**: desktop authoring app, plus a browser viewer |
+| Browser sharing | **Both**: export a self-contained HTML file **and** one-click publish to a hosted demo gallery |
+| Grippers | Vacuum/suction, parallel jaw, bag fork/clamp, **and** custom CAD import |
+| Parts | Cartons, bags/sacks, machined/metal parts, bottles/cans/trays |
+| UR models | **All**, in batches: UR10e/UR20/UR30 → UR5e/UR3e → UR7e/UR12e/UR16e → UR15 and newest |
+| 7th axis | Generic lift/track (editable stroke/speed) **plus product presets** |
+| In v1 | 7th axis, multi-robot cells, Claude/MCP |
+| **Top priority (rev 3)** | **Extremely easy programming and 3D dragging, drag and drop for everything, a very clean UI** |
+| **Top priority (rev 3)** | **Claude/MCP can use every feature, built in from day 1, not bolted on at the end** |
+
+---
+
+## 1. Goals and non-goals
+
+**Goals (v1)**
+1. **Ease of use above all**: a sales engineer with no robot-programming background builds and runs a pick-and-place cell in under 10 minutes, without typing a coordinate.
+2. **Drag and drop everything**: robots, grippers, parts, pallets, conveyors, program blocks, waypoints.
+3. **Claude can do anything the UI can**, on the running app or headless.
+4. **Pick UR models** (all of them) and swap them live.
+5. **Multi-robot cells** synced by signals and shared zones.
+6. **7th axis**: lift or track, generic or from a preset.
+7. **Palletizing wizard** for cartons, bags, bottle packs and trays.
+8. **Import a part from CAD** with its **weight**, or generate cartons, bottles, trays and bags.
+9. **Grippers**: library plus custom CAD wizard.
+10. **Browser viewer**: HTML file export and a hosted gallery; live in-browser physics in v1.1.
+11. **Demo polish**: presenter mode, camera presets, recording, cycle time, URScript export.
+
+**Non-goals (v1)**: live control of a real robot, safety certification,
+offline-programming accuracy beyond about 1 mm, true granular bag contents.
+
+---
+
+## 2. UX principles (the most important section)
+
+The old app was dock panels full of numbers. This one should feel like a
+modern design tool: **you work in the 3D scene, and the panels only help.**
+
+### 2.1 Layout: four modes, one clean screen
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  [Build] [Program] [Run] [Present]          cell name      ▶ ⏸ ⟲  ⚙ │
+├────────────┬───────────────────────────────────────────┬─────────────┤
+│  Library   │                                           │  Inspector  │
+│  (Build)   │                                           │  (whatever  │
+│  or        │              3D scene                     │   is        │
+│  Blocks    │      (the main thing, always big)         │  selected,  │
+│  (Program) │                                           │  few fields)│
+│            │                                           │             │
+├────────────┴───────────────────────────────────────────┴─────────────┤
+│  Program strip / timeline   ● Move above part → ● Pick → ● Place …   │
+└──────────────────────────────────────────────────────────────────────┘
+```
+- **Build**: the library on the left shows thumbnails (robots, grippers, parts, pallets, conveyors, props). Drag into the scene.
+- **Program**: the left side becomes **program blocks**. The bottom strip shows the program as a row of cards. Waypoints are numbered markers in 3D.
+- **Run**: play/pause/speed, the timeline, and a cycle-time HUD. Editing is locked so nothing moves by accident.
+- **Present**: full-screen 3D, big cycle-time and throughput numbers, logo, and camera fly-through. No panels.
+- **Inspector shows few fields** (name, weight, size). Everything else is under an "Advanced" fold. Coordinates are never required, though they're always available.
+- Visuals:
+  - a modern flat theme (light and dark) and one icon set;
+  - generous spacing, plain-English labels ("Move above pallet", not "MoveL p[...]");
+  - empty states that tell you what to do next ("Drag a robot onto the floor to start").
+
+### 2.2 Drag and drop: everything
+| Drag… | …onto | Result |
+|---|---|---|
+| Robot from library | Floor / table / pedestal / rail | Robot placed, snapped to the surface top |
+| Gripper | Robot flange | Gripper mounted, TCP set |
+| Part / CAD file (from Windows Explorer too) | Scene | Import dialog (weight, material); part dropped with physics |
+| Part | Conveyor / spawner | That spawner now feeds this part |
+| Pallet | Floor | Pallet placed; the palletizing wizard is offered |
+| Robot | Lift / track preset | Robot mounted on the 7th axis |
+| Program block | Program strip | Step inserted where dropped |
+| Program card | Another position in the strip | Reordered |
+| **Part** | **Robot** | **"Pick this part" is generated** (approach → grip → retract) |
+| **Part (held)** | **Pallet / table / conveyor / machine** | **"Place here" is generated** |
+| Waypoint marker (3D) | Anywhere | The waypoint moves; a ghost robot previews the pose |
+
+Every drop **snaps intelligently** and shows guides while you drag:
+- to surface tops, edges and centres;
+- to a 10 mm grid (hold Alt to turn it off);
+- to 90° rotations;
+- with alignment guides and live distance labels between objects.
+
+### 2.3 3D dragging of the robot: extremely easy
+- **Grab the tool itself** and drag. The tool slides on a smart plane (horizontal by default, vertical with Shift) and **keeps its orientation** (gripper pointing down unless you rotate it). No 6-handle gizmo is needed for 90% of moves.
+- **Rotate**: one ring around the tool axis (the most common need for cartons), with 90° snaps. Full 3-axis rotation is in "Advanced".
+- **Ghost preview**: a transparent robot shows the pose **before** you let go. Live colour feedback:
+  - **green** = reachable;
+  - **amber** = near a singularity or joint limit;
+  - **red** = unreachable or colliding, shown with a one-line reason.
+- **Reach envelope** appears faintly while dragging, so users learn where the robot can go.
+- **Snap to targets**: near a part's grasp point, a pallet slot or a conveyor end, the tool snaps on with a soft "click".
+- Joint jogging is still available (one slider per joint in the Inspector) but is not the main way to move.
+- **Undo/redo on everything** (Ctrl+Z), including every drag.
+
+### 2.4 Programming: extremely easy
+- **Pick & place in 3 clicks**: click a part → click where it should go → done. The app generates approach, grip, retract, travel, approach, release and retract, using the posture optimizer for good joint configurations.
+- **Teach by dragging**: drag the tool somewhere and press **＋ Add waypoint** (or Space).
+- **Program strip**: a row of cards with icons, each with a plain-English title and thumbnail:
+  - 🟦 **Move** (free / straight line / smooth);
+  - 🟩 **Pick**, 🟥 **Place**;
+  - ⏱ **Wait**, 🔁 **Repeat**, 📦 **Palletize**, 🏭 **Tend machine**, ↕ **Move rail**, 📡 **Signal**.
+
+  Click a card to highlight its waypoint in 3D, and the reverse.
+- **Smart defaults**: approach height, speeds and blend radii come from the part and gripper. Change them once per program, not per step.
+- **Relative waypoints**: steps are tied to the part, pallet or machine they reference, so dragging the pallet keeps the program working.
+- **Templates**: Pick & place, Palletize, Depalletize, Machine tending, Two-robot handoff. Each starts as a working program you then adjust.
+- **Validation as you go**: a card turns amber or red with a one-line fix suggestion ("Too far — move pallet 150 mm closer, or add a rail"). Reuses the old app's singularity/reach diagnostics.
+- URScript export is still there for engineers.
+
+### 2.5 Usability targets (tested every phase with someone who has never used it)
+| Task | Target |
+|---|---|
+| Place a UR10e on a pedestal, mount a vacuum gripper | < 1 min |
+| Import a STEP part, set weight, drop it on a conveyor | < 1 min |
+| Build a pick-and-place program and run it | < 2 min, no typing |
+| Build a 5-layer palletizing cell from scratch | < 10 min |
+| Switch to Present mode and run a demo | 1 click |
+
+---
+
+## 3. Architecture
+
+### 3.1 Headless core and one command layer
+Every action is a **Command** in the core, whether it starts as a drag, a click or a
+Claude tool call. Examples: `AddRobot`, `MoveObject`, `MountGripper`, `ImportPart`,
+`AddWaypoint`, `GeneratePickPlace`, `Run`. The UI and MCP call the **same**
+commands. That gives three things at once:
+
+1. **Claude can do anything the UI can**, by construction. A new feature isn't done until its command has an MCP tool.
+2. **Undo/redo** for free: commands are reversible.
+3. **Scriptability and tests**: every command is unit-tested headless.
+
+```
+  Desktop app (PySide6)          Claude (MCP server)           Browser viewer
+  drags / clicks                 tool calls                     replay / live
+        │                              │                              ▲
+        ▼                              ▼                              │
+  ┌──────────────────── Command layer (do / undo / validate) ──────────┴──┐
+  │ core/ (kinematics, planner)  ·  sim/ (Cell, MJCF, engine, scheduler) │
+  └──────────────────────────────── MuJoCo ──────────────────────────────┘
+```
+
+### 3.2 How Claude connects
+- The **desktop app hosts a local command API** (JSON-RPC over a localhost WebSocket, off by default, with a toggle in Settings).
+- `mcp_server.py` **forwards tool calls to the running app** when it is open: Claude's changes appear live, can be undone, and the user can keep working alongside.
+- With no app open, the MCP server runs the **same core headless**, so Claude can still build, simulate and export.
+- This replaces the old app's file-watch reload: it's faster, two-way, and has no save races.
+- Claude can also **see** the cell. `render_view(camera)` returns a screenshot and `get_report()` returns cycle time, failures, payload and collisions, so it can iterate: "cycle is 9.8 s, try a 2-pick gripper".
+- MCP tools mirror the commands:
+  - cell: `new_cell`, `add_robot`, `mount_gripper`, `add_part`, `import_part_cad`, `add_pallet`, `add_conveyor`, `add_object`, `move_object`;
+  - program: `add_waypoint`, `generate_pick_place`, `plan_palletize`;
+  - signals and multi-robot: `set_signal`, `add_shared_zone`;
+  - run and output: `run`, `get_report`, `render_view`, `export_web`, `publish_gallery`, `export_urscript`, `undo`.
+- Units are mm, degrees and kg.
+
+### 3.3 Technology choices
+| Decision | Choice | Why |
+|---|---|---|
+| Desktop UI | **Python + PySide6** with a custom flat theme (QSS + one icon set) | Reuse; offline laptop at customer sites |
+| Physics | **MuJoCo 3.x** | Stable contacts, fast, Apache-2.0, has a WebAssembly build |
+| Desktop rendering | MuJoCo native renderer in a `QOpenGLWidget`, plus our own overlay layer for gizmos, ghosts, guides, labels and reach envelope | What you see is what is simulated; overlays make it feel like a design tool |
+| Browser | three.js baked replay (v1), MuJoCo WASM live (v1.1) | Tier 1 is guaranteed; tier 2 is the "wow" |
+| Gallery hosting | Static site (e.g. Vercel). "Publish" uploads the exported HTML and a thumbnail and returns a link. | One click from desktop to a shareable link |
+| Python | **3.14 venv** (Phase 0: MuJoCo 4.0, OCP, CoACD and PySide6 all ship 3.14 wheels) | No second Python install needed |
+| Scene format | `.cell` JSON → compiled to MJCF | Commands edit JSON concepts, never XML |
+| Robots | MJCF from UR's official `ur_description`; Menagerie UR5e/UR10e as cross-check | One pipeline for all models |
+| Control | Position actuators + gravity compensation tracking planned trajectories | Real URs follow their path; physics matters mainly for parts |
+| CAD → physics | `trimesh`, **OCP** (STEP), **CoACD** | MuJoCo collides with convex hulls |
+
+### 3.4 Module layout
+```
+core/                      ← ported from UR GUI Simulator, Qt-free, with tests
+  ur_models.py  kinematics.py  posture.py  singularity.py
+  program.py  urscript_export.py  palletizer.py  rail.py  cycle_time.py
+sim/
+  cell.py                  Cell model: robots[], rails, grippers, parts, objects, signals, zones
+  commands/                every user/Claude action: do / undo / validate (+ registry)
+  mjcf_builder.py          Cell → MJCF (namespaced N robots, rails, grippers, world, parts)
+  robot_mjcf.py            UR model → MJCF (+ optional lift/track slide joint)
+  engine.py  controller.py  scheduler.py  grasp.py  parts.py
+  conveyor.py  spawner.py  sensors.py  recorder.py
+  snapping.py              surface/edge/grid/target snapping shared by UI and commands
+  autoprogram.py           3-click pick & place, templates, smart defaults
+assets/
+  cad_import.py  inertia.py  gripper_import.py
+  library/ robots/ grippers/ parts/ pallets/ conveyors/ rails/ props/ machines/ (+ thumbnails)
+api/
+  local_server.py          localhost JSON-RPC/WebSocket the app exposes
+mcp_server.py              MCP tools → forwards to the app, or runs the core headless
+export/
+  web_replay.py  web_live/  gallery_publish.py  video.py  spec_sheet.py
+ui/
+  theme/ (QSS, icons)  main_window.py  modes/ (build, program, run, present)
+  viewport/ (mujoco_view.py, overlays.py, drag_controller.py, ghost.py)
+  library_panel.py  inspector.py  program_strip.py  blocks_panel.py
+tests/
+```
+
+---
+
+## 4. Key technical designs
+
+### 4.1 Robots, 7th axis and multi-robot
+- MJCF per model from official params plus existing meshes; UR colours; simplified collision links; position actuators with gravcomp. Models ship in batches (see Decisions). Each model is checked: MuJoCo FK = `core.kinematics` FK within 0.1 mm.
+- Robot instances are namespaced (`r1_`, `r2_`…) so N robots coexist.
+- **7th axis**: a slide joint under the base, lift or track. `rails/` library has a **generic** item (stroke, speed, carriage height) plus **product presets**; you'll supply the product list and we model stroke, speed and footprint. `core/rail.py` provides minimal-move station planning and retract-before-move.
+- Robot↔robot contacts show red; signals and shared zones prevent them (4.5).
+
+### 4.2 Grippers
+| Type | Physics |
+|---|---|
+| Vacuum (single, multi-cup, zoned foam pad) | MuJoCo `adhesion` per zone; holds only on contact |
+| Parallel jaw (generic, Robotiq 2F-85 from Menagerie) | Finger slide joints + friction |
+| Bag fork / clamp | Static tines + actuated clamp plate |
+| Custom CAD | Wizard: mount offset (ISO 9409 preview), **click to set TCP**, type, mass/COM, fingers or cup faces; URDF/MJCF import |
+
+- **Assisted grasp** (demo default) is a weld constraint that turns on when the part is in the grasp zone. The part keeps its real mass, and on release it falls under real physics.
+- **Physical grasp** relies only on adhesion and friction, for engineering checks.
+- Gripper mass is added to the payload check automatically.
+
+### 4.3 Parts
+| Kind | Built from | Collision |
+|---|---|---|
+| Carton | L×W×H, weight, material | Box primitive |
+| Bottle / can | Ø, height, weight | Cylinder / capsule |
+| Multi-pack / tray | N×M bottles in a tray or a shrink block | Compound primitives |
+| Bag / sack | L×W×H, weight, fill, stiffness | v1: soft-contact rounded box; v1.1: `flexcomp` soft body |
+| CAD part | STEP/STL/OBJ (drag in from Explorer) | Primitive fit → convex hull → **CoACD** (cached) |
+
+**Import dialog** (one screen):
+1. Preview, with mm/m auto-detected and confirmed.
+2. **Weight (kg)** and **material** (sets friction and restitution).
+3. Inertia is computed from the mesh and **scaled to the weight**; COM override is under Advanced.
+4. **Click grasp points** on the part.
+5. Save to the library.
+
+### 4.4 Auto-programming (what makes "3 clicks" work)
+- `autoprogram.generate_pick_place(part, target)` picks the grasp point from the part and the gripper type, sets approach/retract heights from part size, chooses posture with the optimizer, and validates reach and singularity before inserting cards.
+- **Targets** are anything with a "place frame": pallet slots, table spots, conveyor ends, machine fixtures, another robot's handoff point.
+- The palletizer, machine tending and two-robot handoff are templates on top of the same generator.
+
+### 4.5 Multi-robot coordination
+- **Signals**: shared named booleans for robots, conveyors, sensors and machines. Programs Set, Wait for and Pulse them.
+- **Shared zones**: drag out a box; one robot may be inside at a time.
+- The **scheduler** steps all controllers with the physics and records a Gantt timeline (moving / waiting / gripping per robot) that shows bottlenecks.
+
+### 4.6 Palletizing
+- **Wizard** (or drag a pallet in):
+  - pallet type, plus a part from the library;
+  - pattern (column, interlock, pinwheel, bag 3-2 / 5-block) or the **drag-and-drop layer editor**, where you drag cartons around a top-down layer view;
+  - layers, slip sheets, label-out;
+  - pick source (conveyor + spawner or a fixed station);
+  - multi-pick.
+- Planning: posture optimizer, reach/singularity checks, and rail stations.
+- **Two-robot split** across pallets or layers, with a shared infeed zone.
+- **Runs under physics**: stacks settle, and bad patterns tip. Per-box diagnostics come with a suggested fix.
+
+### 4.7 Cell objects
+- Tables, pedestals, pallets, fences.
+- Moving equipment: conveyors (surface-velocity belt zone), spawners, photo-eyes (raycasts).
+- **CNC machine-tending prop** with an animated door and vice.
+- Imported static CAD.
+
+All are library items with thumbnails, and all are drag-and-drop.
+
+### 4.8 Browser viewer and gallery
+- **Tier 1 (v1)**: one self-contained HTML file with:
+  - every body's poses baked per frame, plus meshes and UR colours;
+  - orbit, scrubber, speed and camera presets;
+  - a cycle-time HUD and a multi-robot Gantt.
+
+  It generalises the old `web_export.py`.
+- **Gallery**: a static site listing published demos with thumbnails, titles and descriptions.
+  - **Publish** in the app (or `publish_gallery` from Claude) uploads the HTML and a thumbnail and returns a shareable link.
+  - Links are unlisted by default.
+  - Publishing is always an explicit action, never automatic.
+- **Tier 2 (v1.1)**: the same MJCF in MuJoCo WASM, with live physics. Customers can change the carton weight or pattern and rerun it.
+
+---
+
+## 5. Phases (reordered for rev 3)
+
+Changes from rev 2:
+- **UX foundation and the command/MCP layer come first.**
+- **Every phase's "done" includes "Claude can do it too".**
+- **Palletizing moves earlier** (straight after grippers), so a sales-ready demo exists sooner.
+- Rail, multi-robot and machine tending move after it.
+
+| # | Phase | Deliverable | Done when (UI **and** Claude) |
+|---|---|---|---|
+| **0** | **Spikes + UX design** (≈1–2 wk) | venv; MuJoCo in Qt; MuJoCo WASM in a browser; **clickable UI mockups** of the 4 modes for your sign-off; theme + icon set; command-layer skeleton; local API + MCP "hello" (`new_cell`, `render_view`) | 60 fps in Qt; a box drops on desktop and in the browser; **you approve the mockups**; Claude creates an empty cell and sees a screenshot |
+| **1** | **Robots + Build mode** (≈2–3 wk) | MJCF for batch 1 (UR10e/UR20/UR30), library panel, drag from library to scene, snapping and guides, Inspector, undo/redo, `.cell` save/open, model swap | Place a UR10e on a pedestal in < 30 s by dragging; Claude does the same via `add_robot`; FK within 0.1 mm |
+| **2** | **Easy programming** (≈3 wk) | Drag-the-tool with ghost preview and reach colours, waypoint markers, program strip + blocks, **3-click pick & place**, run/step/timeline, cycle time, URScript export | Someone new builds and runs a pick-and-place in < 2 min; Claude does it with `generate_pick_place` |
+| **3** | **Parts** (≈2 wk) | Carton/bottle/tray/bag generators, CAD import dialog (drag from Explorer), weight → inertia, collision fitting, grasp-point clicking, part library | A STEP part at 2.5 kg reads 2.5 kg in MuJoCo; a 6-layer stack is stable; Claude imports a part by path |
+| **4** | **Grippers** (≈2 wk) | Library (vacuum zoned, jaw, Robotiq 2F-85, bag fork/clamp), drag-onto-flange mounting, custom gripper wizard, assisted/physical grasp | Pick & place works with every gripper; Claude mounts and configures one |
+| **5** | **Palletizing + conveyors** (≈3 wk) | Conveyor, spawner, photo-eye; wizard + drag-and-drop layer editor; cartons/bags/packs; multi-pick; diagnostics | A 5-layer EUR interlock pallet built in < 10 min by hand **and** from one prompt to Claude; runs at ≥1× real time |
+| **6** | **Rail, multi-robot, machine tending** (≈3 wk) | Lift/track (generic + presets), RailMove, robot models batch 2 (UR5e/UR3e), signals, shared zones, scheduler + Gantt, CNC prop, templates | A UR20 on a lift builds an 8-layer pallet; two robots share an infeed with no collisions; Claude builds both cells |
+| **7** | **Browser viewer + gallery** (≈2 wk) | HTML replay export, gallery site, one-click Publish, `export_web`/`publish_gallery` tools | A recorded two-robot run plays smoothly on a phone; publishing gives a link in one click |
+| **8** | **Demo polish** (≈2 wk) | Present mode, camera fly-throughs, MP4/GIF, logo, spec-sheet PDF, onboarding/empty states, model batches 3–4 (UR7e/UR12e/UR16e, UR15/newest) | All usability targets in §2.5 are met by a first-time user |
+| **9** | **v1.1** | Live MuJoCo WASM in the browser, flexcomp bags, physical-grasp tuning library | A customer changes carton weight in the browser and the run replays live |
+
+Rough total for v1 (phases 0–8): **about 20–24 weeks** part-time. About 4
+weeks were added over rev 2 for the design pass, overlay/drag system and command layer.
+
+**Working rule for every phase:**
+- New UI ships with its command and MCP tool, its undo, and a headless test.
+- At the end of each phase, someone who hasn't seen it tries the targets.
+
+---
+
+## 6. What we reuse from UR GUI Simulator
+
+| From | Use |
+|---|---|
+| `robot/ur_models.py`, `ur_kinematics_data.py` | Model registry; correct payload/reach values (WP-2 fixes) |
+| `robot/kinematics.py`, `posture.py`, `singularity.py` | IK, posture choice, singularity margins for live drag colouring. Don't reintroduce the `[0,-90,0,-90,0,0]` start pose. |
+| `robot/rail.py` | 7th-axis station planning |
+| `robot/program.py`, `urscript_export.py` | Program model (re-skinned as cards) and URScript |
+| `robot/palletizer.py`, `scene_planner.py`, `cycle_time.py`, `density.py` | Patterns, planning, cycle time |
+| `robot/gripper.py` | GripperSpec data model |
+| `robot/web_export.py`, `mesh_color.py`, `assets/meshes/*` + `.col` | Browser replay, authentic UR colours |
+| `cad/cad_importer.py` | CAD import starting point |
+| `mcp_server.py` | Tool design and unit conventions (transport changes to the local API) |
+| `robot/spec_sheet.py`, `anim_export.py` | PDF and GIF/MP4 |
+
+The old UI (`ui/`, `gui/`) is **not** reused; the new UX is built fresh.
+
+---
+
+## 7. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| **"Easy" is subjective** | Mockup sign-off in phase 0; timed first-user tests every phase against §2.5 |
+| **Drag/overlay system in a MuJoCo GL view** is custom work | Phase 0 spike includes a ghost robot + one draggable handle; fallback is drawing overlays as extra MuJoCo visual geoms (`mjvScene` user geoms) |
+| Real-time IK during drag is too slow | DLS IK warm-started from the last pose (sub-ms); full posture search only on drop |
+| Friction grasps slip | Assisted (weld) grasp is the default; tune contacts |
+| Bags look fake | Tier-1 soft rounded box in v1; flexcomp in v1.1 |
+| Concave CAD parts | Primitive fit → CoACD with a hull cap; cache |
+| Big pallets / two robots run slowly | Primitives, freeze settled layers, show the real-time factor; browser replay is baked |
+| Multi-robot scope creep | Signals + shared zones only; contacts catch the rest |
+| Local API security | Localhost only, off by default, token in the MCP config |
+| Gallery hosting / accounts | Static hosting on your account; publishing is an explicit action; unlisted links |
+| Wheels for Python 3.14 | Resolved in Phase 0: everything installs on 3.14 |
+| iGPU frame rate (sales laptops) | Phase 0 measured ~36 fps in-app on Intel UHD. Next: shadow quality setting, render only on change when paused, consider three.js-style renderer if needed (browser drew the same cell in 5 ms) |
+| Newer UR model data | Official `ur_description`; flag models without official data |
+| Gripper brand assets | Menagerie or user-supplied CAD |
+
+---
+
+## 8. Remaining open decisions
+1. **Rail product presets**: which lift/track products should be presets?
+2. **Gallery host**: which account/service (Vercel is suggested), and should a password option exist for customer-specific demos?
+3. **Branding**: company logo and colours for the theme, Present mode and the gallery?
+4. **Extra features**: rev 3 adds the UX work and MCP-first design. List any other features you had in mind and they'll be slotted into a phase.
+
+---
+
+## 9. Phase 0 results (2026-11-09)
+
+Everything in Phase 0 was built and verified on this laptop (Intel UHD iGPU,
+Windows 11, Python 3.14, MuJoCo 4.0.0).
+
+| Spike | Result |
+|---|---|
+| **Core** | `Cell` data model, command layer with undo/redo (one drag = one undo step), `.cell` save/open, MuJoCo scene builder with namespaced multi-robot support. 11 tests pass. |
+| **Desktop viewport** | MuJoCo renders in a `QOpenGLWidget`; Qt toolbars/HUD float over the 3D view. Orbit, pan, zoom, click-to-select, drag-on-floor with 10 mm snap, ghost-robot preview all work. **~36 fps** in-app with shadows, physics at real time. |
+| **Browser** | The same compiled cell (`.mjb`) runs in DeepMind's `@mujoco/mujoco` 4.0.0 WebAssembly + three.js. Physics **21× faster than real time**, render **5 ms/frame**. Box resting positions match the desktop exactly. Load 7.6 s (19 MB) — needs compression. |
+| **Claude / MCP** | `mcp_server.py` (17 tools). Verified end-to-end with a real MCP client: against the running app (live, undoable) **and** headless. Bad input returns a clear reason. |
+| **UX mockups** | `web/mockups/index.html`: clickable Build / Program / Run / Present, library drag-and-drop, grab-the-tool dragging with green/amber/red reach feedback, 3-click pick & place, program cards, timeline, presenter mode, "Ask Claude". **Approved 2026-11-09.** |
+
+**Lessons that shape later phases (don't re-learn these):**
+1. MuJoCo 4.0 only initialises its GL loader through its own context. Warm it once (`ensure_mujoco_gl_loader`) before making an `MjrContext` in Qt's context.
+2. Don't request a GL version from Qt: "3.3 compatibility" on Intel gives a context without display lists. The unversioned default gives 4.6 compatibility.
+3. Clear the alpha channel after blitting, or Qt composites translucent geoms as red/magenta.
+4. Menagerie UR meshes are triangle soup (122k tris). Weld vertices **before** decimating, otherwise the decimator tears them. Welded and decimated: 35k tris, 2.5 MB, visually identical.
+5. Render cost on the iGPU was dominated by an infinite floor plane with a 5 cm render grid (≈11 ms) and floor reflection (another full pass). Use a finite floor with 1 m spacing and no reflectance.
+6. MuJoCo 4 API changes: `mjv_moveCamera` no longer takes the scene; MjSpec `attach` renames the child's elements in place (read names first); lights use `type` rather than `directional` in MjSpec.
+7. mcp 2.x renamed FastMCP → `MCPServer`. Raise `ToolError` so Claude sees the real reason.
+
+**Code layout differs slightly from §3.4**: everything lives in one package,
+`cellsim/` (`core/`, `sim/`, `api/`, `ui/`, `export/`); `core/` holds the
+UR GUI Simulator modules ported in Phase 1.
+
+---
+
+## 10. Phase 1 results (2026-11-09)
+
+| Target | Result |
+|---|---|
+| **MJCF for batch 1** | Generated from UR's official description data for UR10e, **UR20, UR30** — and also UR3e, UR5e, UR16e, since their meshes were already in hand (batch 2's robots are done early). `scripts/build_ur_mjcf.py`: UR shell colours split per material, welded + decimated (~43k tris/arm), convex-hull collision, hull-based inertia scaled to UR link masses, position actuators with UR-like torque limits. |
+| **FK within 0.1 mm** | MuJoCo `tool0` = `cellsim.core.kinematics` (ported from UR GUI Simulator) for all 6 models, 25 random poses each; every arm holds its home pose under gravity (< 0.5°). |
+| **Place a UR10e on a pedestal by dragging** | Two drags: pedestal tile → floor, UR10e tile → anywhere on the pedestal. It snaps to the pedestal's top centre (verified with real drop/mouse events in `--selftest`). |
+| **Claude does the same** | `add_robot(model="UR10e", on="pedestal1")` — identical placement, verified headless and live against the app. |
+| **Build mode** | Library (search, category chips, rendered thumbnails, drag or double-click), drop preview (translucent block + footprint + robot reach ring), surface snapping (pedestal/table/pallet/carton tops), 10 mm grid, centre snap, alignment guides, Alt = free; objects carry what stands on them (drag/rotate/resize); Inspector (name, model swap, size, weight, X/Y, ⟲/⟳ 90°, duplicate, delete, Advanced Z/yaw); R / Ctrl+D / Delete / F keys; undo/redo; New/Open/Save `.cell`; Claude on/off toggle in the top bar. |
+| **Modes** | Build (full), Program (placeholder card — Phase 2), Run (locked editing, play/reset/speed), Present (full screen, title, clock, slow orbit, Esc). |
+| **MCP** | 24 tools; new: `list_library`, `add_item`, `add_pallet`, `rotate_object`, `duplicate_object`, `set_object`, `rename_cell`, `on=` for robots/boxes. |
+| Tests | 34 pass (`tests/test_robots.py`, `tests/test_build.py` added). App self-test: ~49 fps mean on the iGPU. |
+
+**Lessons:**
+1. After a structural rebuild the new `MjvScene` has no camera until the next paint — refresh it immediately, or picking/projection right after a drop returns nothing.
+2. Qt shows widgets added to a visible layout on the *next* event-loop pass; hide + unparent replaced widgets so stale ones never paint.
+3. `QDoubleSpinBox` collapses its editor to 1 px under the flat QSS; a plain `QLineEdit` number field is simpler and looks right.
+4. Qt 6 `quit()` sends close events — an "unsaved changes" dialog will block scripted runs; clear the dirty flag first.
+5. UR20/UR30 meshes have no material colours; they render link-grey until we get coloured sources.

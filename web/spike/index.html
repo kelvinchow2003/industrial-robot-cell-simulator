@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cell Browser Spike</title>
+<style>
+  :root { --bg:#eef0f3; --panel:rgba(255,255,255,.92); --line:#d9dde3; --ink:#1f2933; --muted:#52606d; --accent:#1f6feb; }
+  html,body { margin:0; height:100%; background:var(--bg); font:14px/1.4 "Segoe UI",system-ui,sans-serif; color:var(--ink); overflow:hidden; }
+  #view { position:fixed; inset:0; }
+  .pill { position:fixed; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px 14px; }
+  #bar { top:14px; left:50%; transform:translateX(-50%); display:flex; gap:4px; align-items:center; padding:6px 8px; }
+  #hud { top:14px; right:14px; min-width:150px; }
+  #msg { bottom:14px; left:14px; color:var(--muted); max-width:calc(100% - 60px); }
+  button { border:0; border-radius:8px; padding:7px 12px; font:600 13px "Segoe UI",system-ui,sans-serif; background:transparent; color:var(--ink); cursor:pointer; }
+  button:hover { background:#e8edf5; }
+  button.primary { background:var(--accent); color:#fff; }
+  .metric { font-weight:600; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+    "mujoco": "https://cdn.jsdelivr.net/npm/@mujoco/mujoco@4.0.0/mujoco.js"
+} }
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="bar" class="pill">
+  <button id="play" class="primary">▶ Play</button>
+  <button id="reset">⟲ Reset</button>
+  <button id="drop">＋ Drop box</button>
+</div>
+<div id="hud" class="pill"><div class="metric" id="fps">— fps</div><div id="t">t = 0.00 s</div><div id="rtf">real-time ×—</div></div>
+<div id="msg" class="pill">Loading MuJoCo (WebAssembly)…</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import loadMujoco from "mujoco";
+
+const $ = (id) => document.getElementById(id);
+const say = (s) => { $("msg").textContent = s; };
+window.__spike = { ok: false };
+
+try {
+  const t0 = performance.now();
+  const mj = await loadMujoco();
+  const [buf, init] = await Promise.all([
+    fetch("cell.mjb").then(r => r.arrayBuffer()),
+    fetch("init.json").then(r => r.json()),
+  ]);
+  const vfs = new mj.MjVFS();
+  vfs.addBuffer("cell.mjb", new Uint8Array(buf));
+  const model = mj.MjModel.from_binary_path("cell.mjb", vfs);
+  const data = new mj.MjData(model);
+  const reset = () => {
+    mj.mj_resetData(model, data);
+    data.qpos.set(init.qpos);
+    data.ctrl.set(init.ctrl);
+    mj.mj_forward(model, data);
+  };
+  reset();
+  const loadMs = performance.now() - t0;
+
+  // ---- three.js scene ------------------------------------------------------
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  $("view").appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xe6e9ee);
+  scene.fog = new THREE.Fog(0xe6e9ee, 12, 30);
+  const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.01, 100);
+  camera.up.set(0, 0, 1);                       // MuJoCo is Z-up
+  camera.position.set(-2.4, -3.0, 2.2);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0.4, 0, 0.6);
+  controls.update();
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xb8bec8, 1.6));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+  sun.position.set(3, -3, 6);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -3, right: 3, top: 3, bottom: -3 });
+  scene.add(sun);
+  const grid = new THREE.GridHelper(30, 60, 0xb7bdc6, 0xcfd4db);
+  grid.rotation.x = Math.PI / 2;
+  scene.add(grid);
+
+  // ---- build one three.js mesh per visible MuJoCo geom ---------------------
+  const GEOM = { PLANE: 0, SPHERE: 2, CAPSULE: 3, ELLIPSOID: 4, CYLINDER: 5, BOX: 6, MESH: 7 };
+  const meshCache = new Map();
+  function meshGeometry(id) {
+    if (meshCache.has(id)) return meshCache.get(id);
+    const va = model.mesh_vertadr[id], vn = model.mesh_vertnum[id];
+    const fa = model.mesh_faceadr[id], fn = model.mesh_facenum[id];
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(model.mesh_vert.subarray(va * 3, (va + vn) * 3)), 3));
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(model.mesh_face.subarray(fa * 3, (fa + fn) * 3)), 1));
+    g.computeVertexNormals();
+    meshCache.set(id, g);
+    return g;
+  }
+  const objs = [];
+  for (let i = 0; i < model.ngeom; i++) {
+    const type = model.geom_type[i];
+    if (model.geom_group[i] >= 3 || type === GEOM.PLANE) continue;   // collision-only / floor
+    const s = model.geom_size.subarray(i * 3, i * 3 + 3);
+    let geo;
+    switch (type) {
+      case GEOM.BOX: geo = new THREE.BoxGeometry(2 * s[0], 2 * s[1], 2 * s[2]); break;
+      case GEOM.SPHERE: geo = new THREE.SphereGeometry(s[0], 24, 16); break;
+      case GEOM.CYLINDER: geo = new THREE.CylinderGeometry(s[0], s[0], 2 * s[1], 32).rotateX(Math.PI / 2); break;
+      case GEOM.CAPSULE: geo = new THREE.CapsuleGeometry(s[0], 2 * s[1], 8, 16).rotateX(Math.PI / 2); break;
+      case GEOM.MESH: geo = meshGeometry(model.geom_dataid[i]); break;
+      default: continue;
+    }
+    const mat = model.geom_matid[i];
+    const rgba = mat >= 0 ? model.mat_rgba.subarray(mat * 4, mat * 4 + 4) : model.geom_rgba.subarray(i * 4, i * 4 + 4);
+    const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+      color: new THREE.Color(rgba[0], rgba[1], rgba[2]), roughness: 0.55, metalness: 0.05,
+      transparent: rgba[3] < 1, opacity: rgba[3] }));
+    m.castShadow = m.receiveShadow = true;
+    m.matrixAutoUpdate = false;
+    scene.add(m);
+    objs.push([i, m]);
+  }
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), new THREE.ShadowMaterial({ opacity: 0.18 }));
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  const mtx = new THREE.Matrix4();
+  function syncPoses() {
+    const xp = data.geom_xpos, xm = data.geom_xmat;
+    for (const [i, m] of objs) {
+      const r = xm.subarray(i * 9, i * 9 + 9), p = xp.subarray(i * 3, i * 3 + 3);
+      mtx.set(r[0], r[1], r[2], p[0], r[3], r[4], r[5], p[1], r[6], r[7], r[8], p[2], 0, 0, 0, 1);
+      m.matrix.copy(mtx);
+    }
+  }
+
+  // ---- loop -----------------------------------------------------------------
+  let playing = false, last = performance.now(), frames = 0, fpsT = last, simT0 = 0, wallT0 = 0;
+  const dt = model.opt.timestep;
+  $("play").onclick = () => {
+    playing = !playing;
+    $("play").textContent = playing ? "⏸ Pause" : "▶ Play";
+    simT0 = data.time; wallT0 = performance.now();
+  };
+  $("reset").onclick = () => { reset(); syncPoses(); };
+  $("drop").onclick = () => {   // re-drop the first free body from 1.8 m (proves we can drive the state)
+    const j = Array.from({ length: model.njnt }, (_, k) => k).find(k => model.jnt_type[k] === 0);
+    if (j === undefined) return;
+    const a = model.jnt_qposadr[j], d = model.jnt_dofadr[j];
+    data.qpos.set([0.85, 0, 1.8, 1, 0, 0, 0], a);
+    for (let k = 0; k < 6; k++) data.qvel[d + k] = 0;
+    mj.mj_forward(model, data);
+  };
+  addEventListener("resize", () => {
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  function frame(now) {
+    const wall = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    if (playing) {
+      const n = Math.max(1, Math.round(wall / dt));
+      for (let k = 0; k < n; k++) mj.mj_step(model, data);
+    }
+    syncPoses();
+    controls.update();
+    renderer.render(scene, camera);
+    frames++;
+    if (now - fpsT > 500) {
+      const fps = frames * 1000 / (now - fpsT);
+      $("fps").textContent = `${fps.toFixed(0)} fps`;
+      window.__spike.fps = fps;
+      frames = 0; fpsT = now;
+    }
+    $("t").textContent = `t = ${data.time.toFixed(2)} s`;
+    if (playing && now - wallT0 > 500)
+      $("rtf").textContent = `real-time ×${((data.time - simT0) / ((now - wallT0) / 1000)).toFixed(2)}`;
+    window.__spike.time = data.time;
+    requestAnimationFrame(frame);
+  }
+  syncPoses();
+  requestAnimationFrame(frame);
+  say(`Loaded "${init.cell}" in ${loadMs.toFixed(0)} ms · ${model.ngeom} geoms · ${model.nbody} bodies · MuJoCo WASM ${init.mujoco_version} · drag to orbit`);
+  // Throttle-proof benchmark (rAF is capped when the tab is hidden).
+  window.__spike.bench = (steps = 2000, renders = 30) => {
+    let a = performance.now();
+    for (let k = 0; k < steps; k++) mj.mj_step(model, data);
+    const stepUs = (performance.now() - a) * 1000 / steps;
+    a = performance.now();
+    for (let k = 0; k < renders; k++) { syncPoses(); renderer.render(scene, camera); }
+    renderer.getContext().finish();
+    const renderMs = (performance.now() - a) / renders;
+    return { stepUs, realtimeFactor: dt * 1e6 / stepUs, renderMs, estFps: 1000 / (renderMs + 1000 / 60 * 0 + stepUs * Math.round(1 / 60 / dt) / 1000) };
+  };
+  Object.assign(window.__spike, { ok: true, loadMs, ngeom: model.ngeom, nbody: model.nbody,
+    boxZ: () => { const j = Array.from({ length: model.njnt }, (_, k) => k).filter(k => model.jnt_type[k] === 0);
+                  return j.map(k => data.qpos[model.jnt_qposadr[k] + 2]); } });
+} catch (e) {
+  console.error(e);
+  say("Failed: " + (e && e.message ? e.message : e));
+  window.__spike = { ok: false, error: String(e && e.message || e) };
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+"""One clean, flat light theme (from the approved mockups)."""
+
+ACCENT = "#1f6feb"
+TEXT = "#1f2933"
+MUTED = "#6b7785"
+BORDER = "#e3e6ea"
+PANEL = "#ffffff"
+BG = "#f4f5f7"
+
+STYLE = f"""
+* {{ font-family: 'Segoe UI'; font-size: 10pt; color: {TEXT}; }}
+QMainWindow, QWidget#central {{ background: {BG}; }}
+
+/* top bar */
+QFrame#topbar {{ background: {PANEL}; border-bottom: 1px solid {BORDER}; }}
+QLabel#logo {{ font-weight: 700; font-size: 11pt; }}
+QLabel#logoMark {{ background: {ACCENT}; color: white; border-radius: 6px; font-weight: 700; }}
+QFrame#modes {{ background: #eef0f3; border-radius: 9px; }}
+QPushButton#mode {{ border: none; border-radius: 7px; padding: 6px 16px; background: transparent;
+                    color: {MUTED}; font-weight: 600; }}
+QPushButton#mode:checked {{ background: {PANEL}; color: {TEXT}; }}
+QPushButton#mode:hover:!checked {{ color: {TEXT}; }}
+QLineEdit#cellName {{ border: 1px solid transparent; border-radius: 6px; padding: 4px 6px;
+                      font-weight: 600; background: transparent; }}
+QLineEdit#cellName:hover {{ border-color: {BORDER}; }}
+QLineEdit#cellName:focus {{ border-color: {ACCENT}; background: {PANEL}; }}
+QLabel#subtle {{ color: {MUTED}; font-size: 9pt; }}
+QPushButton#icon {{ border: none; border-radius: 7px; padding: 6px 9px; background: transparent; font-size: 11pt; }}
+QPushButton#icon:hover {{ background: #eef2f8; }}
+QPushButton#icon:disabled {{ color: #b7bec7; }}
+QPushButton#primary {{ border: none; border-radius: 8px; padding: 7px 16px; background: {ACCENT}; color: white;
+                       font-weight: 600; }}
+QPushButton#primary:hover {{ background: #1a5fd0; }}
+QPushButton#pill {{ border: 1px solid {BORDER}; border-radius: 12px; padding: 4px 12px; background: {PANEL};
+                    color: {MUTED}; font-size: 9pt; }}
+QPushButton#pill[on="true"] {{ background: #e7f6ee; border-color: #bfe6cf; color: #137a43; }}
+
+/* side panels */
+QFrame#panel {{ background: {PANEL}; border: none; }}
+QFrame#panelLeft {{ background: {PANEL}; border-right: 1px solid {BORDER}; }}
+QFrame#panelRight {{ background: {PANEL}; border-left: 1px solid {BORDER}; }}
+QLabel#h1 {{ font-weight: 700; font-size: 11pt; }}
+QLabel#section {{ color: {MUTED}; font-size: 8pt; font-weight: 700; letter-spacing: 1px; }}
+QDoubleSpinBox {{ border: 1px solid {BORDER}; border-radius: 7px; padding: 0px 8px 0px 4px; min-height: 30px;
+                  background: {PANEL}; }}
+QLineEdit, QComboBox {{ border: 1px solid {BORDER}; border-radius: 7px; padding: 5px 8px;
+                                        background: {PANEL}; min-height: 18px; }}
+QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
+QDoubleSpinBox QLineEdit, QComboBox QLineEdit {{ border: none; padding: 0; min-height: 0; background: transparent; }}
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 0px; height: 0px; border: none; }}
+QComboBox::drop-down {{ border: none; width: 22px; }}
+QPushButton#chip {{ border: 1px solid {BORDER}; border-radius: 11px; padding: 3px 0px; background: {PANEL};
+                    color: {MUTED}; font-size: 8.5pt; }}
+QPushButton#chip:checked {{ background: {TEXT}; border-color: {TEXT}; color: white; }}
+QPushButton#ghost {{ border: 1px solid {BORDER}; border-radius: 8px; padding: 6px 10px; background: {PANEL}; }}
+QPushButton#ghost:hover {{ background: #f3f6fa; }}
+QPushButton#danger {{ border: 1px solid #f1d3d3; border-radius: 8px; padding: 6px 10px; background: {PANEL};
+                      color: #b42318; }}
+QPushButton#danger:hover {{ background: #fdf2f2; }}
+QPushButton#fold {{ border: none; text-align: left; padding: 4px 0; color: {MUTED}; font-weight: 600; background: transparent; }}
+QListWidget#library {{ border: none; background: {PANEL}; outline: none; }}
+QListWidget#library::item {{ border: 1px solid {BORDER}; border-radius: 10px; margin: 3px; padding: 4px;
+                             color: {TEXT}; font-size: 9pt; }}
+QListWidget#library::item:hover {{ border-color: {ACCENT}; background: #f5f8ff; }}
+QListWidget#library::item:selected {{ border-color: {ACCENT}; background: #eef4ff; color: {TEXT}; }}
+QFrame#card {{ background: #f7f8fa; border: 1px solid {BORDER}; border-radius: 10px; }}
+QFrame#tip {{ background: #f2f7ff; border: 1px solid #d6e4ff; border-radius: 10px; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollBar:vertical {{ width: 8px; background: transparent; }}
+QScrollBar::handle:vertical {{ background: #d5dae1; border-radius: 4px; min-height: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+
+/* overlays on the 3D view */
+QFrame#float {{ background: rgba(255,255,255,0.94); border: 1px solid {BORDER}; border-radius: 10px; }}
+QFrame#empty {{ background: rgba(255,255,255,0.96); border: 1px dashed #b9c3cf; border-radius: 14px; }}
+QLabel#emptyTitle {{ font-size: 13pt; font-weight: 700; }}
+QLabel#hud {{ font-weight: 600; }}
+QFrame#present {{ background: rgba(17,24,39,0.72); border-radius: 14px; }}
+QLabel#presentBig {{ color: white; font-size: 26pt; font-weight: 700; }}
+QLabel#presentSmall {{ color: #cbd5e1; font-size: 11pt; }}
+QLabel#presentLogo {{ color: white; font-size: 14pt; font-weight: 700; }}
+"""
