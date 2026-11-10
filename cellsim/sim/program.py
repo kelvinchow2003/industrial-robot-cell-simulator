@@ -1,0 +1,204 @@
+"""
+Robot programs: plain data, stored on the Cell as ``cell.programs[robot_id]``.
+
+A program is a list of **steps**. Every motion step is one waypoint — a tool
+pose *tied to an object* (``ref``): "120 mm above Carton 2", "on EUR pallet,
+300 mm from its centre". Moving the pallet moves the waypoint with it, so a
+program keeps working while the cell is rearranged (PLAN §2.4).
+
+Step types (one card each in the program strip)::
+
+    move   go to a waypoint — "joint" (free, fastest) or "linear" (straight)
+    pick   straight move to the grasp point, then grip whatever part is there
+    place  straight move to the release point, then let go
+    wait   pause for ``seconds``
+
+Everything is JSON (SI units: metres, radians) so commands can snapshot it for
+undo and the API can hand it straight to Claude. No Qt / MuJoCo in here.
+"""
+from __future__ import annotations
+
+import copy
+import math
+
+import numpy as np
+
+from .cell import Cell, CellObject
+
+STEP_TYPES = ("move", "pick", "place", "wait")
+MOTIONS = ("joint", "linear")
+
+#: Pointing straight down, yaw 0 (tool z = world -z).
+DOWN = [math.pi, 0.0, 0.0]
+
+DEFAULT_SETTINGS = {
+    "speed": 0.7,        # fraction of the robot's maximum joint speed / of 1 m/s linear
+    "approach": 0.15,    # m above a pick / place for the approach and retract waypoints
+}
+
+#: How each step type looks on its card (icon, tint) — shared by the UI.
+STEP_STYLE = {
+    "move": ("🟦", "#e8f0fe"),
+    "pick": ("🟩", "#e3f6ec"),
+    "place": ("🟥", "#fde8e8"),
+    "wait": ("⏱", "#f1f3f5"),
+}
+
+
+# --------------------------------------------------------------------------- program dicts
+def empty_program() -> dict:
+    return {"steps": [], **DEFAULT_SETTINGS}
+
+
+def program_of(cell: Cell, rid: str, create: bool = False) -> dict | None:
+    prog = cell.programs.get(rid)
+    if prog is None and create:
+        prog = cell.programs[rid] = empty_program()
+    return prog
+
+
+def settings(prog: dict | None) -> dict:
+    return {k: (prog or {}).get(k, v) for k, v in DEFAULT_SETTINGS.items()}
+
+
+def all_step_ids(cell: Cell) -> set[str]:
+    return {s["id"] for p in cell.programs.values() for s in p.get("steps", [])}
+
+
+def new_step_id(cell: Cell) -> str:
+    used = all_step_ids(cell)
+    k = len(used) + 1
+    while f"s{k}" in used:
+        k += 1
+    return f"s{k}"
+
+
+def find_step(cell: Cell, sid: str) -> tuple[str, int, dict]:
+    """(robot id, index, step) for a step id; KeyError with a clear message."""
+    for rid, prog in cell.programs.items():
+        for i, s in enumerate(prog.get("steps", [])):
+            if s["id"] == sid:
+                return rid, i, s
+    raise KeyError(f"No program step '{sid}'. Steps: {sorted(all_step_ids(cell)) or 'none yet'}")
+
+
+def make_step(stype: str, sid: str, **kw) -> dict:
+    if stype not in STEP_TYPES:
+        raise ValueError(f"Unknown step type '{stype}'. Known: {', '.join(STEP_TYPES)}")
+    step = {"id": sid, "type": stype, "title": kw.get("title") or ""}
+    if stype == "wait":
+        step["seconds"] = float(kw.get("seconds", 1.0))
+        return step
+    step.update(ref=kw.get("ref"), pos=[float(v) for v in kw.get("pos", [0, 0, 0])],
+                rpy=[float(v) for v in kw.get("rpy", DOWN)],
+                motion="linear" if stype in ("pick", "place") else kw.get("motion", "joint"),
+                speed=float(kw.get("speed", 1.0)))
+    return step
+
+
+# --------------------------------------------------------------------------- frames
+def rpy_matrix(rpy) -> np.ndarray:
+    r, p, y = (float(a) for a in rpy)
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def matrix_rpy(R) -> list[float]:
+    R = np.asarray(R, float)
+    pitch = math.asin(max(-1.0, min(1.0, -R[2, 0])))
+    if abs(math.cos(pitch)) > 1e-6:
+        roll = math.atan2(R[2, 1], R[2, 2])
+        yaw = math.atan2(R[1, 0], R[0, 0])
+    else:                                    # gimbal lock: put it all in yaw
+        roll = 0.0
+        yaw = math.atan2(-R[0, 1], R[1, 1])
+    return [roll, pitch, yaw]
+
+
+def object_frame(obj: CellObject | None) -> np.ndarray:
+    """4x4 world transform of an object's frame (bottom-centre of its footprint)."""
+    T = np.eye(4)
+    if obj is not None:
+        T[:3, :3] = rpy_matrix(obj.pose.rpy)
+        T[:3, 3] = obj.pose.pos
+    return T
+
+
+def step_world(cell: Cell, step: dict) -> np.ndarray:
+    """World 4x4 pose of a step's waypoint (tool frame). Raises KeyError if its
+    reference object is gone."""
+    ref = step.get("ref")
+    if ref is not None and ref not in cell.objects:
+        raise KeyError(f"This step is tied to '{ref}', which is no longer in the cell")
+    L = np.eye(4)
+    L[:3, :3] = rpy_matrix(step["rpy"])
+    L[:3, 3] = step["pos"]
+    return object_frame(cell.objects.get(ref) if ref else None) @ L
+
+
+def world_to_ref(cell: Cell, ref: str | None, T_world: np.ndarray) -> tuple[list[float], list[float]]:
+    """(pos, rpy) of a world pose expressed in ``ref``'s frame."""
+    Tr = object_frame(cell.objects.get(ref) if ref else None)
+    L = np.linalg.inv(Tr) @ np.asarray(T_world, float)
+    return [float(v) for v in L[:3, 3]], matrix_rpy(L[:3, :3])
+
+
+def pose_matrix(pos, rpy) -> np.ndarray:
+    T = np.eye(4)
+    T[:3, :3] = rpy_matrix(rpy)
+    T[:3, 3] = pos
+    return T
+
+
+# --------------------------------------------------------------------------- presentation
+def step_title(cell: Cell, step: dict) -> str:
+    if step.get("title"):
+        return step["title"]
+    t = step["type"]
+    if t == "wait":
+        return f"Wait {step.get('seconds', 1.0):g} s"
+    ref = cell.objects.get(step.get("ref") or "")
+    if t == "move":
+        return f"Waypoint · {ref.name}" if ref else "Waypoint"
+    where = ref.name if ref else "the floor"
+    return {"pick": f"Pick {where}", "place": f"Place on {where}"}[t]
+
+
+def step_subtitle(cell: Cell, step: dict) -> str:
+    t = step["type"]
+    if t == "wait":
+        return "pause"
+    ref = cell.objects.get(step.get("ref") or "")
+    mot = "straight" if step.get("motion") == "linear" else "free move"
+    spd = f" · {step.get('speed', 1.0) * 100:.0f}%" if abs(step.get("speed", 1.0) - 1.0) > 1e-6 else ""
+    if t == "pick":
+        return f"grip{spd}"
+    if t == "place":
+        return f"release{spd}"
+    return f"{mot}{spd}" + (f" · tied to {ref.name}" if ref and ref.kind != "robot" else "")
+
+
+def describe_program(cell: Cell, rid: str) -> list[dict]:
+    """Steps in mm / degrees for the API."""
+    out = []
+    for i, s in enumerate((program_of(cell, rid) or {}).get("steps", [])):
+        d = {"step": s["id"], "index": i, "type": s["type"], "title": step_title(cell, s)}
+        if s["type"] == "wait":
+            d["seconds"] = s.get("seconds", 1.0)
+        else:
+            d.update(relative_to=s.get("ref"), motion=s.get("motion"), speed_pct=round(s.get("speed", 1) * 100),
+                     pos_mm=[round(v * 1000, 1) for v in s["pos"]],
+                     rpy_deg=[round(math.degrees(v), 1) for v in s["rpy"]])
+            try:
+                T = step_world(cell, s)
+                d["world_mm"] = [round(float(v) * 1000, 1) for v in T[:3, 3]]
+            except KeyError as e:
+                d["problem"] = str(e.args[0])
+        out.append(d)
+    return out
+
+
+def copy_programs(cell: Cell) -> dict:
+    return copy.deepcopy(cell.programs)

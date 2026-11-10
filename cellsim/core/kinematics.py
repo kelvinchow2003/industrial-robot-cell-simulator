@@ -260,14 +260,19 @@ class Kinematics:
     def jacobian(self, q: np.ndarray, tcp: bool = True) -> np.ndarray:
         """Geometric Jacobian 6x6 in the base frame (all joints revolute, +Z)."""
         frames = self.fk_frames(q)
-        o_end = (frames[-1] if tcp else self.tool0(q))[:3, 3]
-        J = np.zeros((6, 6))
-        for i in range(6):
-            # joint i axis/position = z/origin of the link frame it produces
-            z = frames[i + 1][:3, 2]
-            o = frames[i + 1][:3, 3]
-            J[:3, i] = np.cross(z, o_end - o)
-            J[3:, i] = z
+        return self._jacobian_from(frames, (frames[-1] if tcp else self.tool0(q))[:3, 3])
+
+    @staticmethod
+    def _jacobian_from(frames, o_end) -> np.ndarray:
+        # joint i axis/position = z/origin of the link frame it produces
+        F = np.asarray(frames[1:7])
+        z, r = F[:, :3, 2], o_end - F[:, :3, 3]
+        J = np.empty((6, 6))
+        # cross product written out: np.cross is ~10x slower on tiny arrays
+        J[0] = z[:, 1] * r[:, 2] - z[:, 2] * r[:, 1]
+        J[1] = z[:, 2] * r[:, 0] - z[:, 0] * r[:, 2]
+        J[2] = z[:, 0] * r[:, 1] - z[:, 1] * r[:, 0]
+        J[3:] = z.T
         return J
 
     # ---- inverse kinematics (damped least squares) ------------------------
@@ -296,7 +301,8 @@ class Kinematics:
         pos_err = rot_err = np.inf
         it = 0
         for it in range(1, max_iter + 1):
-            T = self.forward(q, tcp=tcp)
+            frames = self.fk_frames(q)
+            T = frames[-1] if tcp else frames[6] @ self._flange @ self._tool0
             p = T[:3, 3]
             R = T[:3, :3]
             e_pos = p_t - p
@@ -306,7 +312,7 @@ class Kinematics:
             rot_err = float(np.linalg.norm(e_rot))
             if pos_err < tol_pos and rot_err < tol_rot:
                 break
-            J = self.jacobian(q, tcp=tcp)
+            J = self._jacobian_from(frames, p)
             # damped least squares: dq = J^T (J J^T + λ²I)^-1 e
             JJt = J @ J.T + (damping ** 2) * np.eye(6)
             dq = J.T @ np.linalg.solve(JJt, err)

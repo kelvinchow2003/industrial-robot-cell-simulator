@@ -34,6 +34,9 @@ class RobotEntry:
 
 _HOME = (0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0)
 
+#: TCP distance of the default gripper (single vacuum cup) — see ``grippers.py``.
+TOOL_LENGTH = 0.135
+
 
 def _robot(model: str, core: str) -> RobotEntry:
     spec = UR_MODELS[core]
@@ -63,9 +66,19 @@ class LibraryItem:
     key: str                 # stable id used by the UI drag payload and MCP
     title: str
     subtitle: str
-    category: str            # Robots | Stands | Pallets | Parts
+    category: str            # Robots | Grippers | Stands | Pallets | Parts
     kind: str
     params: dict[str, Any] = field(default_factory=dict)
+    thumb: str | None = None    # image path for items not in assets/thumbnails (imported CAD parts)
+
+
+def _builtin_grippers():
+    from .grippers import GRIPPERS
+    return list(GRIPPERS.values())
+
+
+def _gripper_item(g) -> LibraryItem:
+    return LibraryItem(g.key, g.title, g.subtitle, "Grippers", "gripper", {"gripper": g.key})
 
 
 def _robot_items() -> list[LibraryItem]:
@@ -76,6 +89,7 @@ def _robot_items() -> list[LibraryItem]:
 ITEMS: list[LibraryItem] = [
     *[i for i in _robot_items() if i.title in ("UR10e", "UR20", "UR30")],
     *[i for i in _robot_items() if i.title not in ("UR10e", "UR20", "UR30")],
+    *[_gripper_item(g) for g in _builtin_grippers()],
     LibraryItem("pedestal", "Pedestal", "600 mm tall", "Stands", "pedestal",
                 {"size": [0.4, 0.4, 0.6]}),
     LibraryItem("pedestal_low", "Low pedestal", "300 mm tall", "Stands", "pedestal",
@@ -90,6 +104,50 @@ ITEMS: list[LibraryItem] = [
                 {"size": [0.4, 0.3, 0.25], "mass": 8.0}),
     LibraryItem("small_box", "Small box", "250×200×180 · 2.5 kg", "Parts", "box",
                 {"size": [0.25, 0.2, 0.18], "mass": 2.5}),
+    LibraryItem("bottle", "Bottle", "1.5 L PET · Ø90 · 1.6 kg", "Parts", "bottle",
+                {"diameter": 0.09, "size": [0.09, 0.09, 0.32], "mass": 1.6, "material": "PET"}),
+    LibraryItem("can", "Can", "Ø66 × 115 · 0.35 kg", "Parts", "bottle",
+                {"diameter": 0.066, "size": [0.066, 0.066, 0.115], "mass": 0.35, "material": "aluminium",
+                 "shape": "can"}),
+    LibraryItem("bottle_tray", "Bottle tray", "4×3 × 0.5 L · 6.5 kg", "Parts", "tray",
+                {"rows": 3, "cols": 4, "item_diameter": 0.065, "item_height": 0.205, "wrap": "tray",
+                 "mass": 6.5, "material": "PET"}),
+    LibraryItem("shrink_pack", "Shrink pack", "3×2 × 1.5 L · 9.6 kg", "Parts", "tray",
+                {"rows": 2, "cols": 3, "item_diameter": 0.09, "item_height": 0.32, "wrap": "shrink",
+                 "mass": 9.6, "material": "PET"}),
+    LibraryItem("sack", "Sack", "25 kg · 700×450×140", "Parts", "bag",
+                {"size": [0.7, 0.45, 0.14], "mass": 25.0, "material": "woven sack"}),
 ]
 ITEMS_BY_KEY = {i.key: i for i in ITEMS}
-CATEGORIES = ["Robots", "Stands", "Pallets", "Parts"]
+
+
+_PARTS_LOADED = False
+
+
+def find_item(key: str) -> LibraryItem | None:
+    """A library item by key, loading the imported-part library on first need."""
+    load_parts()
+    return ITEMS_BY_KEY.get(str(key).lower()) or ITEMS_BY_KEY.get(str(key))
+
+
+def load_parts(force: bool = False) -> None:
+    """Register every imported CAD part from the part library folder."""
+    global _PARTS_LOADED
+    if _PARTS_LOADED and not force:
+        return
+    _PARTS_LOADED = True
+    from . import cad_import, grippers
+    for entry in cad_import.list_entries():
+        register(cad_import.library_item(entry))
+    grippers.load_custom(force=force)
+
+
+def register(item: LibraryItem) -> None:
+    """Add or replace a library item at runtime (e.g. an imported CAD part)."""
+    old = ITEMS_BY_KEY.get(item.key)
+    if old is not None:
+        ITEMS[ITEMS.index(old)] = item
+    else:
+        ITEMS.append(item)
+    ITEMS_BY_KEY[item.key] = item
+CATEGORIES = ["Robots", "Grippers", "Stands", "Pallets", "Parts"]

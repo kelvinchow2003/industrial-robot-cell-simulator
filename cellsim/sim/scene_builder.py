@@ -17,7 +17,9 @@ from xml.sax.saxutils import quoteattr
 import mujoco
 import numpy as np
 
+from . import parts
 from .cell import Cell, CellObject
+from .gripper_mjcf import GripperBuild, add_gripper
 from .library import ROBOTS
 from .mathutil import rpy_to_quat
 
@@ -39,6 +41,7 @@ WORLD_TEMPLATE = """
     <texture name="grid" type="2d" builtin="checker" rgb1="0.86 0.87 0.89" rgb2="0.83 0.84 0.87"
              mark="edge" markrgb="0.66 0.69 0.73" width="400" height="400"/>
     <material name="floor" texture="grid" texrepeat="2 2" texuniform="true" reflectance="0"/>
+{assets}
   </asset>
   <worldbody>
     <light name="key" pos="3 -3 6" dir="-0.45 0.45 -1" directional="true" castshadow="true"
@@ -63,14 +66,11 @@ def _rgba(obj: CellObject) -> str:
     return _f(obj.params.get("color", [0.7, 0.7, 0.7, 1.0]))
 
 
-def _box_xml(obj: CellObject) -> str:
-    sx, sy, sz = (float(v) for v in obj.params["size"])
-    hx, hy, hz = sx / 2, sy / 2, sz / 2
+def _part_xml(obj: CellObject, mesh_assets: dict) -> str:
+    """Any part (carton, bottle, tray, sack, CAD part): see ``parts.geoms_xml``."""
     joint = f'<freejoint name="{obj.id}/free"/>' if obj.params.get("dynamic", True) else ""
-    return (f'    <body name="{obj.id}" {_pose_attrs(obj)}>{joint}'
-            f'<geom name="{obj.id}/geom" type="box" size="{hx:.6g} {hy:.6g} {hz:.6g}" pos="0 0 {hz:.6g}" '
-            f'mass="{float(obj.params.get("mass", 1.0)):.6g}" rgba="{_rgba(obj)}" '
-            f'friction="0.8 0.01 0.001" solref="0.004 1"/></body>')
+    body = f'    <body name="{obj.id}" {_pose_attrs(obj)}>{joint}{parts.geoms_xml(obj, mesh_assets)}</body>'
+    return body
 
 
 def _table_xml(obj: CellObject) -> str:
@@ -121,7 +121,7 @@ def _pallet_xml(obj: CellObject) -> str:
     return f'    <body name="{obj.id}" {_pose_attrs(obj)}>{"".join(parts)}</body>'
 
 
-SIMPLE_BUILDERS = {"box": _box_xml, "table": _table_xml, "pedestal": _pedestal_xml, "pallet": _pallet_xml}
+SIMPLE_BUILDERS = {"table": _table_xml, "pedestal": _pedestal_xml, "pallet": _pallet_xml}
 
 
 @lru_cache(maxsize=8)
@@ -140,16 +140,30 @@ class BuildInfo:
     robot_home: dict[str, tuple[float, ...]] = field(default_factory=dict)
     #: robot id -> base body's pose relative to the robot's object frame
     robot_base_local: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    #: robot id -> tool body / TCP site names
+    robot_tool: dict[str, str] = field(default_factory=dict)
+    robot_tcp: dict[str, str] = field(default_factory=dict)
+    #: robot id -> its gripper (actuator / body names already prefixed)
+    robot_gripper: dict[str, GripperBuild] = field(default_factory=dict)
+    #: (robot id, part id) -> weld equality name (inactive until the tool grips that part)
+    welds: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
     info = BuildInfo()
     xml_objects = []
+    mesh_assets: dict[str, str] = {}          # mesh name -> file (imported CAD parts)
     for obj in cell.objects.values():
         if obj.kind in SIMPLE_BUILDERS:
             xml_objects.append(SIMPLE_BUILDERS[obj.kind](obj))
             info.body_of[obj.id] = obj.id
-    xml = WORLD_TEMPLATE.format(name=quoteattr(cell.name), timestep=TIMESTEP, objects="\n".join(xml_objects))
+        elif parts.is_part(obj):
+            xml_objects.append(_part_xml(obj, mesh_assets))
+            info.body_of[obj.id] = obj.id
+    assets = "\n".join(f'    <mesh name={quoteattr(n)} file={quoteattr(f)} inertia="convex"/>'
+                       for n, f in mesh_assets.items())
+    xml = WORLD_TEMPLATE.format(name=quoteattr(cell.name), timestep=TIMESTEP, objects="\n".join(xml_objects),
+                                assets=assets)
     spec = mujoco.MjSpec.from_string(xml)
 
     for obj in cell.robots():
@@ -164,13 +178,31 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         info.robot_base_local[obj.id] = (np.array(base.pos, float), np.array(base.quat, float))
         frame = spec.worldbody.add_frame(pos=obj.pose.pos, quat=rpy_to_quat(obj.pose.rpy))
         prefix = f"{obj.id}/"
-        joint_names = [j.name for j in child.joints]       # read BEFORE attach:
-        actuator_names = [a.name for a in child.actuators]  # attach renames in place
+        joint_names = [j.name for j in child.joints]       # arm only: read BEFORE the gripper is added,
+        actuator_names = [a.name for a in child.actuators]  # and before attach renames them in place
+        gb = add_gripper(child, obj.params)
         spec.attach(child, prefix=prefix, frame=frame)
+        gb.fingers = [prefix + n for n in gb.fingers]
+        gb.finger_joints = [prefix + n for n in gb.finger_joints]
+        gb.bodies = [prefix + n for n in gb.bodies]
+        gb.robotiq = prefix + gb.robotiq if gb.robotiq else None
+        info.robot_gripper[obj.id] = gb
         info.body_of[obj.id] = prefix + entry.base_body
         info.robot_joints[obj.id] = [prefix + n for n in joint_names]
         info.robot_actuators[obj.id] = [prefix + n for n in actuator_names]
         info.robot_home[obj.id] = entry.home
+        info.robot_tool[obj.id] = prefix + "tool"
+        info.robot_tcp[obj.id] = prefix + "tcp"
+
+    # one (inactive) weld per robot x movable part: switched on when the tool grips it
+    for rid in info.robot_tool:
+        for obj in cell.objects.values():
+            if parts.is_part(obj) and obj.params.get("dynamic", True):
+                eq = spec.add_equality(name=f"grip/{rid}/{obj.id}", type=mujoco.mjtEq.mjEQ_WELD,
+                                       objtype=mujoco.mjtObj.mjOBJ_BODY, name1=info.robot_tool[rid],
+                                       name2=obj.id, active=False, solref=[0.005, 1.0],
+                                       data=[0.0] * 10 + [1.0, 0.0])
+                info.welds[(rid, obj.id)] = eq.name
     return spec, info
 
 

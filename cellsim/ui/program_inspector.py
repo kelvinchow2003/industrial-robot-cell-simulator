@@ -1,0 +1,424 @@
+"""
+Program mode's Inspector (PLAN §2.1 / §2.4): a few plain fields for the
+selected step — or, with no step selected, for the robot itself (tool
+position, joint sliders, "add waypoint here"). Coordinates live under
+"Advanced"; nothing here is required to build a working program.
+"""
+from __future__ import annotations
+
+import math
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QScrollArea, QSlider, QVBoxLayout, QWidget)
+
+from ..sim import planner
+from ..sim import program as P
+from ..sim.commands import CommandError, SetRobotPose
+from ..sim.library import ROBOTS
+from .inspector import NumberField
+from .program_view import ProgramState
+
+NOTE_STYLE = {"warn": "background:#fdf2df; border:1px solid #f1d9ad; color:#8a5a12;",
+              "bad": "background:#fde8e8; border:1px solid #f3c4c4; color:#a12d2d;",
+              "ok": "background:#e7f6ee; border:1px solid #bfe6cf; color:#137a43;"}
+
+
+class ProgramInspector(QFrame):
+    status = Signal(str)
+    add_waypoint_requested = Signal()
+
+    def __init__(self, session, state: ProgramState, parent=None):
+        super().__init__(parent, objectName="panelRight")
+        self.session, self.state = session, state
+        self.setFixedWidth(300)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+        scroll.viewport().setObjectName("panel")
+        self.body = QFrame(objectName="panel")
+        scroll.setWidget(self.body)
+        self.col = QVBoxLayout(self.body)
+        self.col.setContentsMargins(16, 16, 16, 16)
+        self.col.setSpacing(10)
+        self._fields: dict[str, QWidget] = {}
+        self._shape = None
+        self._adv = False
+        session.on_changed(self.refresh)
+        state.changed.connect(self.refresh)
+
+    # ------------------------------------------------------------------ plumbing
+    def _clear(self) -> None:
+        def drop(lay):
+            while lay.count():
+                it = lay.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()               # deleteLater is deferred; don't let stale widgets paint
+                    w.setParent(None)
+                    w.deleteLater()
+                elif it.layout():
+                    drop(it.layout())
+        drop(self.col)
+        self._fields = {}
+
+    def _run(self, name: str, args: dict) -> bool:
+        try:
+            self.session.stack.run(name, args)
+            return True
+        except CommandError as e:
+            self.status.emit(str(e))
+            self.refresh(force=True)
+            return False
+
+    def _row(self, *pairs) -> None:
+        g = QGridLayout()
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(2)
+        for i, (label, w) in enumerate(pairs):
+            g.addWidget(QLabel(label, objectName="subtle"), 0, i)
+            g.addWidget(w, 1, i)
+            g.setColumnStretch(i, 1)
+        self.col.addLayout(g)
+
+    def _section(self, text: str) -> None:
+        self.col.addSpacing(4)
+        self.col.addWidget(QLabel(text.upper(), objectName="section"))
+
+    def _note(self, key: str) -> None:
+        lbl = QLabel(objectName="note")
+        lbl.setWordWrap(True)
+        self._fields[key] = lbl
+        self.col.addWidget(lbl)
+
+    def _set_note(self, key: str, level: str, text: str) -> None:
+        lbl = self._fields.get(key)
+        if lbl is None:
+            return
+        lbl.setVisible(bool(text))
+        lbl.setText(text)
+        lbl.setStyleSheet(NOTE_STYLE[level] + "border-radius:9px; padding:8px 10px;")
+
+    def _fold(self) -> None:
+        b = QPushButton(("▾" if self._adv else "▸") + "  Advanced", objectName="fold")
+        b.clicked.connect(self._toggle_adv)
+        self.col.addSpacing(6)
+        self.col.addWidget(b)
+
+    def _toggle_adv(self) -> None:
+        self._adv = not self._adv
+        self.refresh(force=True)
+
+    # ------------------------------------------------------------------ refresh
+    def refresh(self, force: bool = False) -> None:
+        if not self.isVisible():
+            self._shape = None
+            return
+        self.state.validate()
+        cell, rid, sid = self.session.cell, self.state.robot, self.state.step
+        step = None
+        if sid:
+            try:
+                step = P.find_step(cell, sid)[2]
+            except KeyError:
+                step = None
+        shape = ("step", sid, step["type"], self._adv) if step else ("robot", rid, self._adv)
+        if force or shape != self._shape:
+            self._shape = None             # stays unset if building fails, so the next refresh retries
+            self._clear()
+            if step is not None:
+                self._build_step(step)
+            elif rid is not None:
+                self._build_robot(rid)
+            else:
+                self.col.addWidget(QLabel("No robot yet — add one in Build mode.", objectName="subtle"))
+            self.col.addStretch(1)
+            self._shape = shape
+        if step is not None:
+            self._load_step(step)
+        elif rid is not None:
+            self._load_robot(rid)
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        self.refresh(force=True)
+
+    # ------------------------------------------------------------------ a step
+    def _build_step(self, step: dict) -> None:
+        head = QHBoxLayout()
+        icon, tint = P.STEP_STYLE[step["type"]]
+        ic = QLabel(icon, alignment=Qt.AlignmentFlag.AlignCenter)
+        ic.setFixedSize(34, 34)
+        ic.setStyleSheet(f"background:{tint}; border-radius:9px; font-size:14pt;")
+        head.addWidget(ic)
+        txt = QVBoxLayout()
+        txt.setSpacing(0)
+        self._fields["kind"] = QLabel(objectName="section")
+        txt.addWidget(self._fields["kind"])
+        self._fields["of"] = QLabel(objectName="subtle")
+        txt.addWidget(self._fields["of"])
+        head.addLayout(txt, 1)
+        self.col.addLayout(head)
+        title = QLineEdit()
+        title.setToolTip("Card title (leave empty for an automatic one)")
+        title.editingFinished.connect(lambda: self._commit_step(title=title.text().strip()))
+        self._fields["title"] = title
+        self.col.addWidget(title)
+        self._note("note")
+
+        if step["type"] == "wait":
+            sec = NumberField(0, 600, 1, " s")
+            sec.editingFinished.connect(lambda: self._commit_step(seconds=sec.value()))
+            self._fields["seconds"] = sec
+            self._row(("Wait for", sec))
+        else:
+            widgets = []
+            if step["type"] == "move":
+                mot = QComboBox()
+                mot.addItem("Free move (fastest)", "joint")
+                mot.addItem("Straight line", "linear")
+                mot.activated.connect(lambda i: self._commit_step(motion=mot.itemData(i)))
+                self._fields["motion"] = mot
+                widgets.append(("Motion", mot))
+            spd = NumberField(5, 100, 0, " %")
+            spd.editingFinished.connect(lambda: self._commit_step(speed=spd.value() / 100))
+            self._fields["speed"] = spd
+            widgets.append(("Speed", spd))
+            self._row(*widgets)
+            ref = QComboBox()
+            ref.setToolTip("The waypoint follows this object when it moves")
+            ref.activated.connect(lambda i: self._commit_step(ref=ref.itemData(i) or "cell"))
+            self._fields["ref"] = ref
+            self._row(("Tied to", ref))
+
+        acts = QHBoxLayout()
+        if step["type"] != "wait":
+            go = QPushButton("⤴  Move robot here", objectName="ghost")
+            go.setToolTip("Put the robot in this step's pose (to teach the next one from here)")
+            go.clicked.connect(self._robot_to_step)
+            acts.addWidget(go)
+        rem = QPushButton("🗑  Delete", objectName="danger")
+        rem.clicked.connect(self._delete_step)
+        acts.addWidget(rem)
+        self.col.addSpacing(4)
+        self.col.addLayout(acts)
+        hint = QLabel("Drag its marker in 3D to move it  ·  R turns it 90°", objectName="subtle")
+        hint.setWordWrap(True)
+        if step["type"] != "wait":
+            self.col.addWidget(hint)
+            self._fold()
+            if self._adv:
+                xs = [NumberField(-50000, 50000, 0, " mm") for _ in range(3)]
+                for i, w in enumerate(xs):
+                    w.editingFinished.connect(lambda i=i, w=w: self._commit_world(i, w.value()))
+                self._fields.update(wx=xs[0], wy=xs[1], wz=xs[2])
+                self._row(("X", xs[0]), ("Y", xs[1]), ("Z", xs[2]))
+                yaw = NumberField(-180, 180, 1, "°")
+                yaw.editingFinished.connect(lambda: self._commit_yaw(yaw.value()))
+                self._fields["yaw"] = yaw
+                self._row(("Tool turn", yaw))
+                self._fields["frame"] = QLabel(objectName="subtle")
+                self._fields["frame"].setWordWrap(True)
+                self.col.addWidget(self._fields["frame"])
+
+    def _set(self, key, value) -> None:
+        w = self._fields.get(key)
+        if w is None or w.hasFocus():
+            return
+        w.blockSignals(True)
+        if isinstance(w, NumberField):
+            w.setValue(value)
+        elif isinstance(w, QLineEdit):
+            w.setText(value)
+            w.setPlaceholderText("")
+        elif isinstance(w, QLabel):
+            w.setText(value)
+        elif isinstance(w, QComboBox):
+            w.setCurrentIndex(max(0, w.findData(value)))
+        elif isinstance(w, QSlider):
+            w.setValue(int(value))
+        w.blockSignals(False)
+
+    def _load_step(self, step: dict) -> None:
+        cell = self.session.cell
+        rid, i, _ = P.find_step(cell, step["id"])
+        n = len(P.program_of(cell, rid)["steps"])
+        self._set("kind", {"move": "MOVE", "pick": "PICK", "place": "PLACE", "wait": "WAIT"}[step["type"]])
+        self._set("of", f"Step {i + 1} of {n}  ·  {cell.get(rid).name}")
+        t = self._fields["title"]
+        if not t.hasFocus():
+            t.setText(step.get("title", ""))
+            t.setPlaceholderText(P.step_title(cell, step))
+        plan = self.session.plan(rid)
+        sp = plan.step(step["id"]) if plan else None
+        if sp is not None and sp.level != "ok":
+            self._set_note("note", sp.level, ("⚠ " if sp.level == "warn" else "⛔ ") + sp.reason)
+        elif sp is not None:
+            self._set_note("note", "ok", f"✓ Reachable  ·  {sp.t0:.1f}–{sp.t1:.1f} s of the cycle")
+        else:
+            self._set_note("note", "ok", "")
+        if step["type"] == "wait":
+            self._set("seconds", step.get("seconds", 1.0))
+            return
+        self._set("motion", step.get("motion", "joint"))
+        self._set("speed", step.get("speed", 1.0) * 100)
+        ref = self._fields.get("ref")
+        if ref is not None and not ref.hasFocus():
+            ref.blockSignals(True)
+            ref.clear()
+            ref.addItem("The cell (fixed spot)", "")
+            for o in cell.objects.values():
+                if o.kind != "robot":
+                    ref.addItem(o.name, o.id)
+            ref.setCurrentIndex(max(0, ref.findData(step.get("ref") or "")))
+            ref.blockSignals(False)
+        try:
+            T = P.step_world(cell, step)
+        except KeyError:
+            return
+        for k, v in zip(("wx", "wy", "wz"), T[:3, 3]):
+            self._set(k, v * 1000)
+        self._set("yaw", math.degrees(step["rpy"][2]))
+        robj = cell.objects.get(step.get("ref") or "")
+        self._set("frame", "Cell coordinates. " + (f"Stored relative to {robj.name}: "
+                  f"{', '.join(f'{v * 1000:.0f}' for v in step['pos'])} mm." if robj else ""))
+
+    def _commit_step(self, **changes) -> None:
+        sid = self.state.step
+        if not sid:
+            return
+        try:
+            _, _, st = P.find_step(self.session.cell, sid)
+        except KeyError:
+            return
+        changes = {k: v for k, v in changes.items()
+                   if not (k in st and st[k] == v) and not (k == "ref" and (st.get("ref") or "cell") == v)}
+        if changes:
+            self._run("update_step", {"step": sid, **changes})
+
+    def _commit_world(self, axis: int, mm: float) -> None:
+        sid = self.state.step
+        _, _, st = P.find_step(self.session.cell, sid)
+        T = P.step_world(self.session.cell, st)
+        if abs(T[axis, 3] - mm / 1000) < 1e-7:
+            return
+        p = [float(v) for v in T[:3, 3]]
+        p[axis] = mm / 1000
+        self._run("update_step", {"step": sid, "world_pos": p})
+
+    def _commit_yaw(self, deg: float) -> None:
+        sid = self.state.step
+        _, _, st = P.find_step(self.session.cell, sid)
+        r = list(st["rpy"])
+        if abs(math.degrees(r[2]) - deg) < 1e-4:
+            return
+        r[2] = math.radians(deg)
+        self._run("update_step", {"step": sid, "rpy": r})
+
+    def _delete_step(self) -> None:
+        sid = self.state.step
+        self.state.set_step(None)
+        if sid and self._run("remove_step", {"step": sid}):
+            self.status.emit("Deleted the step  ·  Ctrl+Z to undo")
+
+    def _robot_to_step(self) -> None:
+        sid = self.state.step
+        rid, _, _ = P.find_step(self.session.cell, sid)
+        plan = self.session.plan(rid)
+        sp = plan.step(sid) if plan else None
+        if sp is None or sp.q is None:
+            self.status.emit("The robot can't reach this step" + (f" — {sp.reason}" if sp else ""))
+            return
+        self._run("set_robot_pose", {"robot": rid, "q": [float(v) for v in sp.q]})
+
+    # ------------------------------------------------------------------ the robot
+    def _build_robot(self, rid: str) -> None:
+        obj = self.session.cell.get(rid)
+        head = QLabel(obj.name, objectName="h1")
+        self._fields["rname"] = head
+        self.col.addWidget(head)
+        sub = QLabel("Grab the blue handle on the tool and drag it. Space adds a waypoint there.",
+                     objectName="subtle")
+        sub.setWordWrap(True)
+        self.col.addWidget(sub)
+        self._note("reach")
+        self._section("Tool position")
+        xs = [NumberField(-50000, 50000, 0, " mm") for _ in range(3)]
+        for i, w in enumerate(xs):
+            w.editingFinished.connect(lambda i=i, w=w: self._commit_tool(i, w.value()))
+        self._fields.update(tx=xs[0], ty=xs[1], tz=xs[2])
+        self._row(("X", xs[0]), ("Y", xs[1]), ("Z", xs[2]))
+        acts = QHBoxLayout()
+        add = QPushButton("＋  Add waypoint here", objectName="ghost")
+        add.clicked.connect(self.add_waypoint_requested.emit)
+        home = QPushButton("⌂  Home", objectName="ghost")
+        home.setToolTip("Back to the robot's home pose")
+        home.clicked.connect(self._home)
+        acts.addWidget(add)
+        acts.addWidget(home)
+        self.col.addLayout(acts)
+        self._section("Joints")
+        names = ("Base", "Shoulder", "Elbow", "Wrist 1", "Wrist 2", "Wrist 3")
+        kin = planner.kinematics(self.session.cell, rid)
+        for j, name in enumerate(names):
+            row = QHBoxLayout()
+            lbl = QLabel(name, objectName="subtle")
+            lbl.setFixedWidth(58)
+            row.addWidget(lbl)
+            sl = QSlider(Qt.Orientation.Horizontal)
+            lo, hi = math.degrees(kin.q_min[j]), math.degrees(kin.q_max[j])
+            sl.setRange(int(max(lo, -360)), int(min(hi, 360)))
+            sl.valueChanged.connect(lambda v, j=j: self._jog_joint(j, v))
+            sl.sliderReleased.connect(self.session.stack.end_merge)
+            row.addWidget(sl, 1)
+            val = QLabel("", objectName="subtle")
+            val.setFixedWidth(40)
+            val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(val)
+            self._fields[f"j{j}"] = sl
+            self._fields[f"j{j}v"] = val
+            self.col.addLayout(row)
+
+    def _load_robot(self, rid: str) -> None:
+        cell = self.session.cell
+        obj = cell.get(rid)
+        e = ROBOTS[obj.params["model"]]
+        self._set("rname", obj.name)
+        q = planner.start_q(cell, rid)
+        T = planner.tcp_world(cell, rid, q)
+        for k, v in zip(("tx", "ty", "tz"), T[:3, 3]):
+            self._set(k, v * 1000)
+        for j in range(6):
+            sl = self._fields.get(f"j{j}")
+            if sl is not None and not sl.isSliderDown():
+                self._set(f"j{j}", round(math.degrees(q[j])))
+            self._set(f"j{j}v", f"{math.degrees(q[j]):.0f}°")
+        r = planner.reach_check(cell, rid, T, prefer=q, quick=True)
+        txt = {"ok": "✓ Comfortable pose", "warn": f"⚠ {r.reason}", "bad": f"⛔ {r.reason}"}[r.level]
+        self._set_note("reach", r.level, f"{txt}  ·  {e.model}, {e.payload_kg:g} kg payload, "
+                                          f"{e.reach_m * 1000:.0f} mm reach")
+
+    def _commit_tool(self, axis: int, mm: float) -> None:
+        rid = self.state.robot
+        T = planner.tcp_world(self.session.cell, rid)
+        if abs(T[axis, 3] - mm / 1000) < 1e-7:
+            return
+        T[axis, 3] = mm / 1000
+        self._run("jog_tool", {"robot": rid, "pos": [float(v) for v in T[:3, 3]], "rpy": P.matrix_rpy(T[:3, :3])})
+
+    def _jog_joint(self, j: int, deg: int) -> None:
+        rid = self.state.robot
+        q = planner.start_q(self.session.cell, rid)
+        q[j] = math.radians(deg)
+        try:
+            self.session.stack.execute(SetRobotPose(robot=rid, q=[float(v) for v in q]),
+                                       merge=self._fields[f"j{j}"].isSliderDown())
+        except CommandError as e:
+            self.status.emit(str(e))
+
+    def _home(self) -> None:
+        rid = self.state.robot
+        self._run("set_robot_pose", {"robot": rid, "q": list(ROBOTS[self.session.cell.get(rid).params["model"]].home)})

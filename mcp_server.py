@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -38,7 +39,15 @@ server = MCPServer(
         "Object poses are the centre of the object's footprint (bottom face). To mount a robot on a "
         "pedestal or put cartons on a pallet use on=<object id> — it snaps exactly like a drag in the app. "
         "Call list_library for what can be placed, get_state to see the cell and render_view to look at "
-        "it after changes. Every change is undoable with undo."),
+        "it after changes. Every change is undoable with undo. "
+        "Programming: generate_pick_place(part, target) writes a complete pick & place (6 steps tied to the "
+        "part and the target, so moving them keeps the program right); get_program shows each step's "
+        "status (ok / warn / bad + the reason); run_program simulates it with physics and reports cycle "
+        "time, grips and where the parts ended up. Teach custom moves with jog_tool + add_waypoint. "
+        "Grippers: every robot starts with a single vacuum cup; mount_gripper swaps it (4-cup vacuum or foam "
+        "pad for cartons, parallel jaw / Robotiq 2F-85 for bottles, cans and machined parts, bag clamp for "
+        "sacks) and re-fits existing picks. The run report gives each carry's peak grip load (% of what the "
+        "gripper can hold); grasp mode 'physical' makes parts really slip when it exceeds 100 %."),
 )
 
 _backend: AppBackend | HeadlessBackend | None = None
@@ -47,7 +56,8 @@ _backend: AppBackend | HeadlessBackend | None = None
 def _b() -> AppBackend | HeadlessBackend:
     """Prefer the running app; re-check each call in case it was opened/closed."""
     global _backend
-    app = AppBackend.discover()
+    # CELLSIM_BACKEND=headless never touches a running app (scripted checks)
+    app = None if os.environ.get("CELLSIM_BACKEND") == "headless" else AppBackend.discover()
     if app is not None:
         _backend = app
     elif not isinstance(_backend, HeadlessBackend):
@@ -195,9 +205,12 @@ def duplicate_object(id: str, dx_mm: float | None = None, dy_mm: float | None = 
 
 @server.tool()
 def set_object(id: str, name: str | None = None, length_mm: float | None = None, width_mm: float | None = None,
-               height_mm: float | None = None, mass_kg: float | None = None, dynamic: bool | None = None) -> dict:
-    """Change an object's name, size (mm) or a box's weight/physics — like editing the Inspector.
-    Making a pedestal taller lifts the robot on it."""
+               height_mm: float | None = None, mass_kg: float | None = None, dynamic: bool | None = None,
+               material: str | None = None, diameter_mm: float | None = None, rows: int | None = None,
+               cols: int | None = None) -> dict:
+    """Change an object's name, size (mm), or a part's weight / material / physics — like editing the
+    Inspector. Bottles take diameter_mm; trays take rows / cols. Making a pedestal taller lifts the
+    robot on it."""
     _, cell = _raw("get_cell", {})
     obj = next((o for o in cell["objects"] if o["id"] == id), None)
     if obj is None:
@@ -215,6 +228,13 @@ def set_object(id: str, name: str | None = None, length_mm: float | None = None,
         params["mass"] = mass_kg
     if dynamic is not None:
         params["dynamic"] = dynamic
+    if material is not None:
+        params["material"] = material
+    if diameter_mm is not None:
+        params["diameter"] = diameter_mm / 1000
+    for k, v in (("rows", rows), ("cols", cols)):
+        if v is not None:
+            params[k] = v
     args: dict = {"id": id, "params": params}
     if name:
         args["name"] = name
@@ -245,6 +265,320 @@ def redo() -> dict:
     return _call("redo")
 
 
+# ---------------------------------------------------------------- parts (Phase 3)
+_PART_ITEMS = {"carton": "carton", "box": "small_box", "bottle": "bottle", "can": "can", "tray": "bottle_tray",
+               "shrink_pack": "shrink_pack", "sack": "sack", "bag": "sack"}
+
+
+@server.tool()
+def add_part(type: str = "carton", on: str | None = None, x_mm: float | None = None, y_mm: float | None = None,
+             yaw_deg: float = 0, mass_kg: float | None = None, material: str | None = None,
+             length_mm: float | None = None, width_mm: float | None = None, height_mm: float | None = None,
+             diameter_mm: float | None = None, rows: int | None = None, cols: int | None = None,
+             shrink_wrapped: bool | None = None, name: str | None = None) -> dict:
+    """Add a part: type carton | box | bottle | can | tray (N×M bottles) | shrink_pack | sack. Sizes in mm:
+    cartons / sacks take length / width / height; bottles / cans diameter + height; trays rows, cols,
+    diameter + height of each bottle (shrink_wrapped=True for a film pack). material sets friction and
+    bounce (list_library lists them). on=<id> stands it on a pallet / table / other part."""
+    key = _PART_ITEMS.get(type.strip().lower())
+    if key is None:
+        raise ToolError(f"type must be one of {', '.join(_PART_ITEMS)} (or use add_item for an imported part)")
+    params: dict = {}
+    if mass_kg is not None:
+        params["mass"] = mass_kg
+    if material is not None:
+        params["material"] = material
+    if key in ("bottle", "can"):
+        if diameter_mm is not None:
+            params["diameter"] = diameter_mm / 1000
+        if height_mm is not None:
+            params["size"] = [0.1, 0.1, height_mm / 1000]
+            params.setdefault("diameter", {"bottle": 0.09, "can": 0.066}[key])
+    elif key in ("bottle_tray", "shrink_pack"):
+        for k, v in (("rows", rows), ("cols", cols)):
+            if v is not None:
+                params[k] = v
+        if diameter_mm is not None:
+            params["item_diameter"] = diameter_mm / 1000
+        if height_mm is not None:
+            params["item_height"] = height_mm / 1000
+        if shrink_wrapped is not None:
+            params["wrap"] = "shrink" if shrink_wrapped else "tray"
+    elif any(v is not None for v in (length_mm, width_mm, height_mm)):
+        default = {"carton": [400, 300, 250], "small_box": [250, 200, 180], "sack": [700, 450, 140]}[key]
+        params["size"] = [(v if v is not None else d) / 1000 for v, d in zip((length_mm, width_mm, height_mm), default)]
+    return _add(None, x_mm, y_mm, 0, yaw_deg, params, name, on, item=key)
+
+
+@server.tool()
+def import_part(path: str, mass_kg: float | None = None, material: str = "steel", units: str = "auto",
+                up: str = "z", name: str | None = None, collision: str = "auto", on: str | None = None,
+                x_mm: float | None = None, y_mm: float | None = None) -> dict:
+    """Import a CAD part (STEP / STL / OBJ file path) into the part library: weight in kg (default:
+    from the material's density), units auto | mm | cm | m | in (STEP is always mm), up z | y. The
+    inertia is computed from the shape and scaled to the weight; collision is fitted automatically
+    (box / cylinder / convex hull / convex pieces; or force one). Returns the library item key; give
+    on=<id> or x/y to also place it in the cell right away."""
+    _, res = _raw("import_part", {"path": path, "mass": mass_kg, "material": material, "units": units, "up": up,
+                                  "name": name, "collision": collision})
+    out = {"backend": _b().name, **res}
+    if on is not None or x_mm is not None:
+        out["placed"] = _add(None, x_mm, y_mm, 0, 0, {}, None, on, item=res["item"])
+    return out
+
+
+@server.tool()
+def set_grasp_point(id: str, x_mm: float, y_mm: float, z_mm: float) -> dict:
+    """Where the gripper takes hold of a part, in the part's own frame (mm, origin = bottom centre of
+    its footprint; default = top centre). Vacuum cups sit on this point; jaws hold just below it, around
+    it. Regenerate its pick & place afterwards."""
+    return _call("execute", command="set_params", args={"id": id, "params": {"grasp": _m(x_mm, y_mm, z_mm)}})
+
+
+# ---------------------------------------------------------------- grippers (Phase 4)
+@server.tool()
+def mount_gripper(gripper: str | None = None, robot: str | None = None, grasp_mode: str | None = None,
+                  tcp_z_mm: float | None = None, tcp_x_mm: float | None = None, tcp_y_mm: float | None = None,
+                  mass_kg: float | None = None) -> dict:
+    """Mount a gripper on a robot's flange, or change its settings (omit gripper to keep the current one).
+    gripper: vacuum_cup | vacuum_quad (4 cups, cartons) | vacuum_foam (2-zone foam pad, cartons / packs /
+    sacks) | jaw (parallel jaw, 0-120 mm) | robotiq_2f85 (0-85 mm) | bag_clamp (sacks) | custom_… (see
+    import_gripper; list_library lists them all with weight, stroke and rated load). grasp_mode: 'assisted'
+    (demo default: holds whatever it closes on) or 'physical' (lets go when the load exceeds what the
+    cups / fingers can hold — slips show in run_program's report). tcp_* override the tool centre point (mm
+    from the flange), mass_kg the gripper's weight. Existing pick & place steps are re-fitted (a jaw grips
+    lower and may turn 90° to fit the part). The gripper's weight counts against the robot's payload."""
+    args: dict = {"robot": robot}
+    if gripper is not None:
+        args["gripper"] = gripper
+    if grasp_mode is not None:
+        args["mode"] = grasp_mode
+    if any(v is not None for v in (tcp_x_mm, tcp_y_mm, tcp_z_mm)):
+        cur = _raw("get_gripper", {"robot": robot})[1]["tcp_mm"] if gripper is None else [0, 0, None]
+        x = tcp_x_mm if tcp_x_mm is not None else cur[0]
+        y = tcp_y_mm if tcp_y_mm is not None else cur[1]
+        z = tcp_z_mm if tcp_z_mm is not None else cur[2]
+        if z is None:
+            raise ToolError("Give tcp_z_mm too when mounting a new gripper with a custom TCP")
+        args["tcp"] = _m(x, y, z)
+    if mass_kg is not None:
+        args["mass"] = mass_kg
+    return _call("execute", command="mount_gripper", args=args)
+
+
+@server.tool()
+def get_gripper(robot: str | None = None) -> dict:
+    """The robot's gripper: type, grasp mode, weight, TCP (mm from the flange), stroke or pad size, rated load."""
+    return _call("get_gripper", robot=robot)
+
+
+@server.tool()
+def import_gripper(path: str, type: str = "vacuum", mass_kg: float | None = None, tcp_x_mm: float = 0,
+                   tcp_y_mm: float = 0, tcp_z_mm: float | None = None, units: str = "auto", axis: str = "z",
+                   name: str | None = None, stroke_mm: float | None = None, rated_part_kg: float | None = None,
+                   mount_on: str | None = None) -> dict:
+    """Import a custom gripper from CAD (STEP / STL / OBJ path). type: vacuum | jaw | clamp. axis: the
+    direction the tool points in the file (z, y, x or -z …); the model is mounted with its back face on
+    the flange, centred. tcp_z_mm defaults to the tip; mass_kg defaults to an estimate from the volume.
+    stroke_mm (jaw / clamp): widest opening. mount_on=<robot id> also mounts it right away."""
+    tcp = None if tcp_z_mm is None else _m(tcp_x_mm, tcp_y_mm, tcp_z_mm)
+    _, res = _raw("import_gripper", {"path": path, "type": type, "mass": mass_kg, "tcp": tcp, "units": units,
+                                     "axis": axis, "name": name,
+                                     "stroke": None if stroke_mm is None else stroke_mm / 1000,
+                                     "max_part_kg": rated_part_kg})
+    out = {"backend": _b().name, **res}
+    if mount_on is not None:
+        out["mounted"] = _call("execute", command="mount_gripper", args={"robot": mount_on,
+                                                                          "gripper": res["gripper"]})
+    return out
+
+
+# ---------------------------------------------------------------- programming (Phase 2)
+_MOTION = {"free": "joint", "joint": "joint", "straight": "linear", "linear": "linear"}
+
+
+def _motion(m: str | None) -> str | None:
+    if m is None:
+        return None
+    try:
+        return _MOTION[m.strip().lower()]
+    except KeyError:
+        raise ToolError("motion must be 'free' (fastest, joint space) or 'straight' (straight line)") from None
+
+
+def _down(yaw_deg: float | None) -> list[float]:
+    return [math.pi, 0.0, math.radians(yaw_deg or 0.0)]
+
+
+@server.tool()
+def generate_pick_place(part: str, target: str | None = None, x_mm: float | None = None,
+                        y_mm: float | None = None, robot: str | None = None, approach_mm: float | None = None,
+                        rotate_part_deg: float | None = None, index: int | None = None) -> dict:
+    """Pick & place in one call (the app's "3 clicks"): the robot picks `part` (a box id) and puts it
+    on `target` (pallet / table / pedestal / another box), at cell point x/y on it (default: its
+    centre) — or on the floor at x/y when target is omitted. Adds 6 steps: move above part, pick,
+    lift, move above target, place, retract. robot defaults to the one that can reach both.
+    rotate_part_deg turns the part on the target (0 or 180 = aligned with it). Returns the new steps;
+    then call get_program to see whether every step is reachable."""
+    args: dict = {"part": part, "target": target}
+    if x_mm is not None and y_mm is not None:
+        args["pos"] = _m(x_mm, y_mm, 0)
+    elif x_mm is not None or y_mm is not None:
+        raise ToolError("give both x_mm and y_mm, or neither")
+    for k, v in (("robot", robot), ("index", index)):
+        if v is not None:
+            args[k] = v
+    if approach_mm is not None:
+        args["approach"] = approach_mm / 1000
+    if rotate_part_deg is not None:
+        args["place_yaw"] = math.radians(rotate_part_deg)
+    return _call("execute", command="generate_pick_place", args=args)
+
+
+@server.tool()
+def jog_tool(x_mm: float, y_mm: float, z_mm: float, yaw_deg: float = 0, robot: str | None = None) -> dict:
+    """Move the robot's tool (pointing straight down, turned by yaw_deg) to a cell point — the same as
+    dragging the tool in the app. Rejected with the reason (out of reach, singular, below the floor)
+    if it can't get there. The robot starts its program from this pose."""
+    args: dict = {"pos": _m(x_mm, y_mm, z_mm), "rpy": _down(yaw_deg)}
+    if robot:
+        args["robot"] = robot
+    return _call("execute", command="jog_tool", args=args)
+
+
+@server.tool()
+def set_robot_joints(joints_deg: list[float], robot: str | None = None) -> dict:
+    """Put the arm in a pose given as 6 joint angles in degrees (base, shoulder, elbow, wrist 1-3)."""
+    args: dict = {"q": [math.radians(v) for v in joints_deg]}
+    if robot:
+        args["robot"] = robot
+    return _call("execute", command="set_robot_pose", args=args)
+
+
+@server.tool()
+def check_reach(x_mm: float, y_mm: float, z_mm: float, yaw_deg: float = 0, robot: str | None = None) -> dict:
+    """Can the robot put its tool (pointing down) here? 'ok' / 'warn' / 'bad' with a plain reason.
+    Changes nothing."""
+    return _call("check_reach", robot=robot, pos=_m(x_mm, y_mm, z_mm), rpy=_down(yaw_deg))
+
+
+@server.tool()
+def add_waypoint(x_mm: float | None = None, y_mm: float | None = None, z_mm: float | None = None,
+                 yaw_deg: float = 0, relative_to: str | None = None, motion: str = "free",
+                 robot: str | None = None, index: int | None = None, title: str | None = None) -> dict:
+    """Add a Move step. Without coordinates it records where the tool is now (after jog_tool).
+    Coordinates are cell mm (tool pointing down, turned by yaw_deg). relative_to=<object id> ties the
+    waypoint to that object so it follows it when moved. motion: 'free' (fastest) or 'straight'.
+    index inserts it at that position (0 = first; default last)."""
+    args: dict = {"motion": _motion(motion)}
+    coords = (x_mm, y_mm, z_mm)
+    if any(v is not None for v in coords):
+        if any(v is None for v in coords):
+            raise ToolError("give x_mm, y_mm and z_mm together (or none to use the current tool pose)")
+        args["pos"] = _m(*coords)
+        args["rpy"] = _down(yaw_deg)
+    for k, v in (("robot", robot), ("index", index), ("ref", relative_to), ("title", title)):
+        if v is not None:
+            args[k] = v
+    return _call("execute", command="add_waypoint", args=args)
+
+
+@server.tool()
+def add_wait(seconds: float, robot: str | None = None, index: int | None = None) -> dict:
+    """Add a Wait step (pause) to a robot's program."""
+    args: dict = {"type": "wait", "seconds": seconds}
+    for k, v in (("robot", robot), ("index", index)):
+        if v is not None:
+            args[k] = v
+    return _call("execute", command="add_step", args=args)
+
+
+@server.tool()
+def edit_step(step: str, x_mm: float | None = None, y_mm: float | None = None, z_mm: float | None = None,
+              motion: str | None = None, speed_pct: float | None = None, seconds: float | None = None,
+              relative_to: str | None = None, title: str | None = None) -> dict:
+    """Change a program step (ids from get_program). x/y/z move its waypoint (cell mm; omitted ones
+    keep their value); relative_to re-ties it to another object ('cell' for none) without moving it;
+    motion 'free' / 'straight'; speed_pct 5-100; seconds for a Wait."""
+    args: dict = {"step": step}
+    if any(v is not None for v in (x_mm, y_mm, z_mm)):
+        prog = _raw("get_program", {})[1]["programs"]
+        cur = next((st for p in prog for st in p["steps"] if st["step"] == step), None)
+        if cur is None or "world_mm" not in cur:
+            raise ToolError(f"No waypoint step '{step}'. Use get_program to list steps.")
+        args["world_pos"] = [(cur["world_mm"][i] if v is None else v) / 1000
+                             for i, v in enumerate((x_mm, y_mm, z_mm))]
+    if motion is not None:
+        args["motion"] = _motion(motion)
+    if speed_pct is not None:
+        args["speed"] = speed_pct / 100
+    for k, v in (("seconds", seconds), ("ref", relative_to), ("title", title)):
+        if v is not None:
+            args[k] = v
+    return _call("execute", command="update_step", args=args)
+
+
+@server.tool()
+def remove_step(step: str) -> dict:
+    """Delete a program step."""
+    return _call("execute", command="remove_step", args={"step": step})
+
+
+@server.tool()
+def move_step(step: str, index: int) -> dict:
+    """Reorder: move a step to position `index` (0 = first)."""
+    return _call("execute", command="move_step", args={"step": step, "index": index})
+
+
+@server.tool()
+def clear_program(robot: str | None = None) -> dict:
+    """Delete every step of a robot's program."""
+    return _call("execute", command="clear_program", args={"robot": robot} if robot else {})
+
+
+@server.tool()
+def set_program_settings(speed_pct: float | None = None, approach_mm: float | None = None,
+                         robot: str | None = None) -> dict:
+    """Program-wide defaults: speed_pct (5-100 % of the robot's maximum) and approach_mm (how far above
+    a pick / place the generated approach and retract waypoints sit)."""
+    args: dict = {}
+    if speed_pct is not None:
+        args["speed"] = speed_pct / 100
+    if approach_mm is not None:
+        args["approach"] = approach_mm / 1000
+    if robot:
+        args["robot"] = robot
+    return _call("execute", command="set_program_settings", args=args)
+
+
+@server.tool()
+def get_program(robot: str | None = None) -> dict:
+    """Every robot's program: steps with type, title, waypoint (cell mm), what it is tied to, status
+    (ok / warn / bad) and a plain-English problem for anything not ok, plus the cycle time."""
+    return _call("get_program", robot=robot)
+
+
+@server.tool()
+def run_program(seconds: float | None = None) -> dict:
+    """Run every robot's program from the start with physics (to the end, or for `seconds`) and report:
+    cycle time, places per hour, each step's status, grips / releases / missed picks, and where
+    every part ended up. The app (if open) shows the result."""
+    return _call("run_program", seconds=seconds)
+
+
+@server.tool()
+def get_report() -> dict:
+    """The current run report (cycle time, step status, events, part positions) without re-running."""
+    return _call("get_report")
+
+
+@server.tool()
+def export_urscript(robot: str | None = None, path: str | None = None) -> dict:
+    """The robot's program as URScript for a real UR controller (vacuum on digital out 0). With
+    `path`, also writes a .script file."""
+    return _call("export_urscript", robot=robot, path=path)
+
+
 # ---------------------------------------------------------------- inspecting / running
 @server.tool()
 def get_state() -> dict:
@@ -254,8 +588,9 @@ def get_state() -> dict:
 
 @server.tool()
 def simulate(action: str = "step", seconds: float = 2.0) -> dict:
-    """Control physics: 'step' runs `seconds` of simulation now; 'play'/'pause' toggle the
-    app's real-time playback; 'reset' returns everything to its starting pose."""
+    """Control the simulation: 'step' runs `seconds` now (robots follow their programs); 'play' /
+    'pause' the app's real-time playback; 'reset' back to the start; 'next_step' runs to the end of
+    the current program step; 'seek' jumps to time `seconds` of the program."""
     return _call("sim", action=action, seconds=seconds)
 
 

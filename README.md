@@ -1,7 +1,7 @@
 # Industrial Robot Cell Simulator
 
 A MuJoCo-based simulator for building UR robot cells for sales demos. The full
-plan is in [PLAN.md](PLAN.md). **Status: Phase 1 (robots + Build mode) done.**
+plan is in [PLAN.md](PLAN.md). **Status: Phase 4 (grippers) done.**
 
 ## Setup (Windows, Python 3.14)
 
@@ -25,11 +25,11 @@ in the UR GUI Simulator repo):
 |---|---|
 | Desktop app | `.venv/Scripts/python.exe -m cellsim.app [file.cell]` |
 | …with Claude connected at start (or click the Claude pill) | `.venv/Scripts/python.exe -m cellsim.app --api` |
-| Scripted self-test (drag & drop build, modes, screenshots) | `.venv/Scripts/python.exe -m cellsim.app --selftest out_dir` |
+| Scripted self-test (build, program and run with real mouse events; screenshots) | `.venv/Scripts/python.exe -m cellsim.app --selftest out_dir` |
 | Tests | `.venv/Scripts/python.exe -m pytest -q` |
 | Export a cell for the browser | `.venv/Scripts/python.exe -m cellsim.export.web_bundle` |
 | Serve browser spike + UI mockups | `.venv/Scripts/python.exe -m http.server 8710 --directory web` then open `/spike/` and `/mockups/` |
-| MCP end-to-end check | `.venv/Scripts/python.exe scripts/mcp_smoke.py out_dir` |
+| MCP end-to-end check (`--headless` leaves a running app alone) | `.venv/Scripts/python.exe scripts/mcp_smoke.py out_dir [--headless]` |
 
 Build mode: drag a tile from the library into the scene (it lands on whatever is
 under it — pedestal, table, pallet or floor — with a live preview; Alt = no
@@ -37,6 +37,29 @@ snapping), or double-click a tile. Drag objects to move them (things on top come
 along), R / Shift+R rotate 90°, Ctrl+D duplicate, Delete, F frame, Ctrl+Z / Ctrl+Y.
 Orbit by dragging empty space, right-drag to pan, wheel to zoom. Space plays,
 F5 presents, Esc leaves Present.
+
+Program mode:
+- **Click a part, then click where it should go.** Six steps are written for you, tied to the part and the target, so moving them keeps the program right.
+- Or grab the blue handle on the robot's tool and drag it (Shift = up/down, Alt = no snapping). The ghost shows green / amber / red with the reason. Space adds a waypoint; R turns the tool.
+- Drag blocks from the left onto the program strip, drag cards to reorder, and drag the numbered markers in 3D.
+- ▶ Play runs it with physics in Run mode (timeline, next step, speed, loop, cycle time, places / hour).
+- Export URScript from the left panel.
+
+Parts: cartons, bottles, cans, bottle trays, shrink packs and sacks are library
+tiles (pick a material in the Inspector). **Import CAD part…** (or drag a STEP /
+STL / OBJ from Explorer into the scene) opens a dialog: check the size, type the
+weight, click where the vacuum cup should hold it. Imported parts are kept in
+`%APPDATA%/CellSim/parts` (`CELLSIM_PARTS` overrides).
+
+Grippers: drag a gripper tile (vacuum cup, 4-cup vacuum, foam pad, parallel jaw,
+Robotiq 2F-85, bag clamp) onto a robot, or pick one in the robot's Inspector.
+Existing picks are re-fitted to the new gripper. **Assisted** grasp (the default)
+holds whatever the gripper closes on. **Physical** grasp lets go when the load is
+more than the cups or fingers can hold. Either way, the run report gives each
+carry's peak grip load. **Custom gripper from CAD…** (in the robot's Inspector)
+opens a wizard: pick the tool direction, type and weight, then click the TCP on a
+side view. Custom grippers are kept in `%APPDATA%/CellSim/grippers`
+(`CELLSIM_GRIPPERS` overrides).
 
 ## Connect Claude (MCP)
 
@@ -56,7 +79,12 @@ Claude Desktop (`claude_desktop_config.json`):
 ```
 
 If the app is running with `--api`, Claude's changes appear live in it and are
-undoable. Otherwise the tools run the same engine headless.
+undoable. Otherwise the tools run the same engine headless (set
+`CELLSIM_BACKEND=headless` to force that). Claude can program the robot too, with
+`generate_pick_place`, `get_program`, `run_program`, `jog_tool`, `add_waypoint`,
+`edit_step`, `export_urscript` and more, plus parts: `add_part`, `import_part` (by file
+path), `set_grasp_point`, plus grippers: `mount_gripper`, `get_gripper`, `import_gripper`
+(45 tools).
 
 ## Layout
 
@@ -66,11 +94,21 @@ cellsim/
   sim/      cell.py (data model) · commands.py (every action, undo/redo)
             snapping.py (placement rules) · scene_builder.py (Cell → MuJoCo)
             engine.py · library.py (robots + library items)
+            program.py (steps tied to objects) · planner.py (reach, trajectories,
+            pick & place generator, URScript) · runner.py (runs programs in physics)
+            parts.py (part kinds, materials, grasp points) · cad_import.py (STEP/STL/OBJ
+            → mass, inertia, fitted collision, part library)
+            grippers.py (gripper library, what fits what, grasp points, custom CAD
+            grippers) · gripper_mjcf.py (gripper geometry + fingers on the flange)
   session.py   Cell + commands + engine, shared by app and headless
   api/      dispatch.py (one method table) · server.py (localhost WebSocket)
             backends.py (app vs headless)
   ui/       viewport.py (3D view, drag & drop, snapping overlays) · library_panel.py
-            inspector.py · theme.py
+            inspector.py · theme.py · program_view.py (tool drag, ghost, markers,
+            3-click pick & place) · program_strip.py · program_panel.py
+            program_inspector.py · run_bar.py (Run controls + timeline)
+            import_dialog.py (CAD import: preview, weight, click the grasp point)
+            gripper_dialog.py (custom gripper wizard: click the TCP)
   export/   web_bundle.py (.mjb + init.json for the browser)
   app.py    desktop entry point
 mcp_server.py   MCP tools for Claude (mm / deg / kg)

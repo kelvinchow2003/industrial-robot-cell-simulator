@@ -1,7 +1,7 @@
 """
 End-to-end check of mcp_server.py through a real MCP stdio client.
 
-    python scripts/mcp_smoke.py OUT_DIR
+    python scripts/mcp_smoke.py OUT_DIR [--headless]
 
 Builds a small cell the way Claude would, simulates it, renders it and
 undoes a step. Prints which backend answered (desktop app or headless).
@@ -37,7 +37,11 @@ def _payload(res):
 
 async def main(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "mcp_server.py")])
+    env = None
+    if "--headless" in sys.argv:            # leave any running app alone
+        import os
+        env = {**os.environ, "CELLSIM_BACKEND": "headless"}
+    params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "mcp_server.py")], env=env)
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
         await s.initialize()
         tools = sorted(t.name for t in (await s.list_tools()).tools)
@@ -79,6 +83,96 @@ async def main(out_dir: Path) -> None:
         except RuntimeError as e:
             print("box on a robot rejected:", str(e)[:120])
 
+        # ---- Phase 2: program the robot the way Claude would
+        await call("new_cell", name="MCP pick & place")
+        ped = await call("add_pedestal")
+        rob = await call("add_robot", model="UR10e", on=ped["id"])
+        pal = await call("add_pallet", type="EUR", x_mm=0, y_mm=-950)
+        tab = await call("add_table", x_mm=950)
+        box = await call("add_box", on=tab["id"])
+        pp = await call("generate_pick_place", part=box["id"], target=pal["id"])
+        print("generate_pick_place ->", pp["titles"])
+        prog = (await call("get_program"))["programs"][0]
+        print("get_program -> cycle", prog["cycle_time_s"], "s;",
+              [(st["title"], st["status"]) for st in prog["steps"]])
+        print("check_reach far ->", await call("check_reach", x_mm=3000, y_mm=0, z_mm=900))
+        print("jog_tool ->", (await call("jog_tool", x_mm=500, y_mm=400, z_mm=1000))["reach"])
+        rep = await call("run_program")
+        carton = next(p for p in rep["parts"] if p["id"] == box["id"])
+        print("run_program -> cycle", rep["cycle_time_s"], "s, events",
+              [e["event"] for e in rep["events"]], "carton at", carton["pos_mm"])
+        img = await call("render_view", width=800, height=500, azimuth_deg=120)
+        (out_dir / "mcp_program_render.png").write_bytes(base64.b64decode(img["_data"]))
+        script = await call("export_urscript", path=str(out_dir / "pick_place.script"))
+        print("export_urscript ->", script["written"], script["script"].count("movel("), "movel")
+
+        # ---- Phase 3: parts — a generated STEP file imported by path, plus a bottle tray
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+        step = out_dir / "flange.step"
+        w = STEPControl_Writer()
+        w.Transfer(BRepPrimAPI_MakeCylinder(60.0, 25.0).Shape(), STEPControl_AsIs)
+        w.Write(str(step))
+        await call("clear_program")
+        imp = await call("import_part", path=str(step), mass_kg=2.5, material="steel", on=tab["id"],
+                         x_mm=950, y_mm=260)
+        print("import_part ->", {k: imp[k] for k in ("item", "size_mm", "mass_kg", "collision")})
+        part = imp["placed"]["id"]
+        state = await call("get_state")
+        print("  in MuJoCo:", next(o for o in state["objects"] if o["id"] == part)["mass_kg"], "kg")
+        tray = await call("add_part", type="tray", rows=2, cols=3, on=pal["id"], x_mm=-300, y_mm=-1100)
+        print("add_part tray ->", tray["id"])
+        await call("generate_pick_place", part=part, target=pal["id"], x_mm=250, y_mm=-950)
+        rep = await call("run_program")
+        fin = next(p for p in rep["parts"] if p["id"] == part)
+        print("run_program (STEP part) ->", [e["event"] for e in rep["events"]], "at", fin["pos_mm"],
+              "knocked", rep["knocked_parts"])
+
+        # ---- Phase 4: grippers — swap to a jaw for bottles, a custom CAD gripper, physical grasp
+        await call("new_cell", name="MCP grippers")
+        ped = await call("add_pedestal")
+        rob = await call("add_robot", model="UR10e", on=ped["id"])
+        tab = await call("add_table", x_mm=750)
+        out_tab = await call("add_table", y_mm=950, yaw_deg=90)
+        bottle = await call("add_part", type="can", on=tab["id"])
+        wide = await call("add_part", type="bottle", on=tab["id"], x_mm=750, y_mm=-250)
+        lib = await call("list_library")
+        print("grippers:", [g["gripper"] for g in lib["grippers"]])
+        await call("generate_pick_place", part=bottle["id"], target=out_tab["id"])
+        await call("generate_pick_place", part=wide["id"], target=out_tab["id"], x_mm=150, y_mm=950)
+        m = await call("mount_gripper", gripper="robotiq_2f85")
+        print("mount_gripper robotiq ->", {k: m[k] for k in ("title", "tcp_mm", "mass_kg")},
+              "refitted", m.get("steps_refitted"), "warnings", m.get("warnings"))
+        prog = (await call("get_program"))["programs"][0]
+        await call("remove_step", step=prog["steps"][-1]["step"])
+        for st in prog["steps"][6:11][::-1]:
+            await call("remove_step", step=st["step"])
+        rep = await call("run_program")
+        print("run_program (2F-85) ->", [(e["event"], e.get("grip_load_pct")) for e in rep["events"]],
+              "bottle at", next(p for p in rep["parts"] if p["id"] == bottle["id"])["pos_mm"])
+        try:
+            await call("mount_gripper", gripper="bag_clamp")
+            await call("generate_pick_place", part=bottle["id"], target=tab["id"])
+        except RuntimeError as e:
+            print("bag clamp on a bottle rejected:", str(e)[:110])
+        import trimesh
+        g = trimesh.creation.cylinder(radius=40, height=150)
+        g.apply_translation([0, 0, 75])
+        g.export(out_dir / "my_gripper.stl")
+        imp = await call("import_gripper", path=str(out_dir / "my_gripper.stl"), type="vacuum", mass_kg=1.1,
+                         name="My suction tool", mount_on=rob["id"])
+        print("import_gripper ->", {k: imp[k] for k in ("gripper", "size_mm", "tcp_mm", "mass_kg")},
+              "mounted", imp["mounted"]["title"])
+        await call("mount_gripper", grasp_mode="physical")
+        await call("set_program_settings", speed_pct=100)
+        print("get_gripper ->", await call("get_gripper"))
+        rep = await call("run_program")
+        print("run_program (custom, physical) ->", [(e["event"], e.get("grip_load_pct")) for e in rep["events"]],
+              "peak load", rep["robots"][0].get("peak_grip_load_pct"), "%")
+        img = await call("render_view", width=800, height=500, azimuth_deg=120)
+        (out_dir / "mcp_gripper_render.png").write_bytes(base64.b64decode(img["_data"]))
+
 
 if __name__ == "__main__":
-    asyncio.run(main(Path(sys.argv[1] if len(sys.argv) > 1 else "mcp_smoke_out")))
+    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    asyncio.run(main(Path(pos[0] if pos else "mcp_smoke_out")))

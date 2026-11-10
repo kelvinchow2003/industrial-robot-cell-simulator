@@ -20,11 +20,12 @@ Interaction:
   * R / Shift+R ................ rotate the selection 90 / -90 degrees
   * Ctrl+D / Delete ............ duplicate / delete the selection
   * F .......................... frame the selection (or the whole cell)
-  * G .......................... toggle the ghost-robot preview
+
+Program mode (``program_view.py``): grab the tool and drag it, drag waypoint
+markers, click a part then where it goes.
 """
 from __future__ import annotations
 
-import io
 import time
 
 import mujoco
@@ -84,6 +85,8 @@ class MujocoViewport(QOpenGLWidget):
     fps_updated = Signal(float)
     status = Signal(str)                 # one-line feedback for the hint bar
     item_dropped = Signal(str)           # new object id
+    cad_dropped = Signal(str, float, float)   # a CAD file from Explorer, dropped at widget x, y
+    gripper_mounted = Signal(object)     # robot id a gripper tile was dropped on
 
     def __init__(self, session: Session, parent=None):
         super().__init__(parent)
@@ -104,7 +107,7 @@ class MujocoViewport(QOpenGLWidget):
 
         self.selected: str | None = None
         self.editable = True          # False in Run / Present: clicks only orbit
-        self.ghost_enabled = False
+        self.program = None           # ProgramView, attached by the main window
         self._preview: dict | None = None   # library drop preview {kind, params, snap, key}
         self._guides: list = []
         self._press: dict | None = None
@@ -152,9 +155,9 @@ class MujocoViewport(QOpenGLWidget):
                                                  eng.info.body_of[self.selected])
         mujoco.mjv_updateScene(eng.model, eng.data, self.opt, self.pert, cam,
                                mujoco.mjtCatBit.mjCAT_ALL, self.scn)
-        if self.ghost_enabled:
-            self._add_ghost()
         self._add_overlays()
+        if self.program is not None and self.program.active:
+            self.program.add_overlays()
 
     # ------------------------------------------------------------------ overlays
     def _geom(self, gtype, size, pos, rgba, mat=None):
@@ -185,6 +188,15 @@ class MujocoViewport(QOpenGLWidget):
     def _add_overlays(self) -> None:
         # live preview of a library drop: translucent block + footprint + reach
         pv = self._preview
+        if pv and pv["kind"] == "gripper":       # ring + halo on the flange it will mount to
+            if pv.get("robot"):
+                eng = self.session.engine
+                p, R = eng.tcp_pose(pv["robot"])
+                L = eng.gripper(pv["robot"]).length
+                flange = p - R[:, 2] * L
+                self._geom(mujoco.mjtGeom.mjGEOM_SPHERE, [0.09, 0, 0], flange, [*GREEN, 0.35])
+                self._geom(mujoco.mjtGeom.mjGEOM_SPHERE, [0.025, 0, 0], flange, [*GREEN, 0.9])
+            pv = None
         if pv:
             kind, params, pos = pv["kind"], pv["params"], pv["snap"].pos
             rgba = [*GREEN, 0.35]
@@ -210,34 +222,48 @@ class MujocoViewport(QOpenGLWidget):
         for a, b in self._guides + (pv["snap"].guides if pv else []):
             self._line(a, b, [*BLUE, 1.0], 2.0)
 
-    def _add_ghost(self) -> None:
-        """Spike of the 'ghost preview': a translucent copy of each robot at a
-        preview pose, drawn from a second MjData into the same scene."""
+    def add_robot_ghost(self, rid: str, q, rgba) -> None:
+        """A translucent copy of robot ``rid`` at joint pose ``q`` (the drag preview),
+        drawn from a second MjData into the same scene."""
         eng = self.session.engine
         m, g = eng.model, self._ghost_data
+        if rid not in eng._qadr:
+            return
         g.qpos[:] = eng.data.qpos
-        t = time.perf_counter()
-        for rid, joints in eng.info.robot_joints.items():
-            for k, name in enumerate(joints[:3]):
-                jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
-                g.qpos[m.jnt_qposadr[jid]] += 0.45 * np.sin(0.8 * t + k)
-        mujoco.mj_forward(m, g)
+        g.qpos[eng._qadr[rid]] = q
+        mujoco.mj_kinematics(m, g)
         first = self.scn.ngeom
         mujoco.mjv_addGeoms(m, g, self.opt, self.pert, mujoco.mjtCatBit.mjCAT_DYNAMIC, self.scn)
-        robot_roots = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, eng.info.body_of[r])
-                       for r in eng.info.robot_joints}
+        base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, eng.info.body_of[rid])
+        keep = first
         for i in range(first, self.scn.ngeom):
             geom = self.scn.geoms[i]
-            is_robot = (geom.objtype == mujoco.mjtObj.mjOBJ_GEOM and
-                        m.body_rootid[m.geom_bodyid[geom.objid]] in
-                        {m.body_rootid[b] for b in robot_roots})
-            geom.matid = -1          # materials would override rgba
-            if is_robot:
-                geom.rgba[:] = [0.25, 0.85, 0.55, 0.35]   # "reachable" green ghost
-                geom.emission = 0.25
-                geom.specular = 0.0
-            else:
-                geom.rgba[3] = 0.0
+            if not (geom.objtype == mujoco.mjtObj.mjOBJ_GEOM and m.geom_group[geom.objid] == 2 and
+                    self._in_subtree(m, m.geom_bodyid[geom.objid], base)):
+                continue
+            dst = self.scn.geoms[keep]
+            if keep != i:             # compact: keep only this robot's visual geoms
+                dst.type, dst.dataid, dst.objtype, dst.objid = geom.type, geom.dataid, geom.objtype, geom.objid
+                dst.size[:], dst.pos[:], dst.mat[:] = geom.size, geom.pos, geom.mat
+                dst.segid, dst.modelrbound = geom.segid, geom.modelrbound
+            dst.matid = -1            # materials would override rgba
+            dst.texid = -1
+            dst.transparent = 1
+            dst.castshadow = 0
+            dst.rgba[:] = rgba
+            dst.emission = 0.3
+            dst.specular = 0.0
+            dst.category = mujoco.mjtCatBit.mjCAT_DECOR
+            keep += 1
+        self.scn.ngeom = keep
+
+    @staticmethod
+    def _in_subtree(m, body: int, root: int) -> bool:
+        while body > 0:
+            if body == root:
+                return True
+            body = m.body_parentid[body]
+        return False
 
     def paintGL(self) -> None:
         if self.con is None:
@@ -266,6 +292,8 @@ class MujocoViewport(QOpenGLWidget):
         GL.glClearColor(0.0, 0.0, 0.0, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
         GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
+        if self._program_active():
+            self.program.tick()
         self._frames += 1
         now = time.perf_counter()
         if now - self._fps_t0 >= 0.5:
@@ -365,9 +393,16 @@ class MujocoViewport(QOpenGLWidget):
         o, d = self._ray(x, y)
         return snapping.ray_hit_surface(self.session.cell, o, d, exclude)
 
+    def _program_active(self) -> bool:
+        return self.program is not None and self.program.active
+
     def mousePressEvent(self, ev) -> None:
         self._last_mouse = ev.position().toPoint()
         self._press = None
+        self.setFocus()
+        if self._program_active() and self.program.press(ev):
+            self.update()
+            return
         if ev.button() != Qt.MouseButton.LeftButton:
             return
         x, y = ev.position().x(), ev.position().y()
@@ -388,6 +423,8 @@ class MujocoViewport(QOpenGLWidget):
         pos = ev.position().toPoint()
         dx, dy = pos.x() - self._last_mouse.x(), pos.y() - self._last_mouse.y()
         self._last_mouse = pos
+        if self._program_active() and self.program.move(ev):
+            return
         pr = self._press
         if pr:
             if not pr["dragging"]:
@@ -420,6 +457,9 @@ class MujocoViewport(QOpenGLWidget):
         self.update()
 
     def mouseReleaseEvent(self, ev) -> None:
+        if self._program_active() and self.program.release(ev):
+            self.update()
+            return
         if self._press and self._press["dragging"]:
             self.session.stack.end_merge()
         self._press = None
@@ -432,6 +472,8 @@ class MujocoViewport(QOpenGLWidget):
         item = ITEMS_BY_KEY.get(key)
         if item is None or self.scn is None:
             return None
+        if item.kind == "gripper":
+            return self._preview_gripper(item, x, y)
         hit = self._surface_under(x, y, set())
         if hit is None:
             self._preview = None
@@ -447,8 +489,54 @@ class MujocoViewport(QOpenGLWidget):
         self.update()
         return snap
 
+    def _robot_near(self, x: float, y: float) -> str | None:
+        """The robot under the cursor, else the one whose base is nearest the floor point."""
+        oid, _ = self._pick(x, y)
+        cell = self.session.cell
+        if oid is not None and cell.objects[oid].kind == "robot":
+            return oid
+        robots = cell.robots()
+        if not robots:
+            return None
+        o, d = self._ray(x, y)
+        hit = self._hit_plane(o, d, 0.0)
+        if hit is None:
+            return robots[0].id if len(robots) == 1 else None
+        best = min(robots, key=lambda r: np.linalg.norm(np.array(r.pose.pos[:2]) - hit[:2]))
+        reach = ROBOTS[best.params["model"]].reach_m
+        return best.id if np.linalg.norm(np.array(best.pose.pos[:2]) - hit[:2]) < reach + 0.5 else None
+
+    def _preview_gripper(self, item, x: float, y: float):
+        rid = self._robot_near(x, y)
+        self._preview = {"key": item.key, "kind": "gripper", "params": dict(item.params), "robot": rid}
+        if rid is None:
+            self.status.emit(f"{item.title}  ·  drop it on a robot to mount it"
+                             if self.session.cell.robots() else "Add a robot first, then drop the gripper on it")
+        else:
+            self.status.emit(f"{item.title}  ·  drop to mount it on {self.session.cell.get(rid).name}")
+        self.update()
+        return True
+
     def commit_drop(self) -> str | None:
         pv, self._preview = self._preview, None
+        if pv and pv["kind"] == "gripper":
+            self.update()
+            if not pv.get("robot"):
+                return None
+            try:
+                res = self.session.stack.run("mount_gripper", {"robot": pv["robot"], "gripper": pv["params"]["gripper"]})
+            except CommandError as e:
+                self.status.emit(str(e))
+                return None
+            self.set_selected(pv["robot"])
+            self.gripper_mounted.emit(pv["robot"])
+            msg = f"Mounted {res['title']} on {self.session.cell.get(pv['robot']).name}"
+            if res.get("steps_refitted"):
+                msg += f"  ·  {res['steps_refitted']} program steps re-fitted"
+            if res.get("warnings"):
+                msg += "  ·  ⚠ " + "; ".join(res["warnings"])
+            self.status.emit(msg + "  ·  Ctrl+Z to undo")
+            return pv["robot"]
         if not pv:
             return None
         try:
@@ -466,11 +554,24 @@ class MujocoViewport(QOpenGLWidget):
         self._preview = None
         self.update()
 
+    @staticmethod
+    def _cad_file(md) -> str | None:
+        """The first STEP / STL / OBJ file in a drag from Explorer, if any."""
+        for url in md.urls() if md.hasUrls() else []:
+            f = url.toLocalFile()
+            if f.lower().endswith((".step", ".stp", ".stl", ".obj", ".ply")):
+                return f
+        return None
+
     def dragEnterEvent(self, ev) -> None:
-        if self.editable and ev.mimeData().hasFormat(ITEM_MIME):
+        if self.editable and (ev.mimeData().hasFormat(ITEM_MIME) or self._cad_file(ev.mimeData())):
             ev.acceptProposedAction()
 
     def dragMoveEvent(self, ev) -> None:
+        if not ev.mimeData().hasFormat(ITEM_MIME):
+            ev.acceptProposedAction()           # a CAD file: placed after the import dialog
+            self.status.emit("Drop to import this CAD part here")
+            return
         key = bytes(ev.mimeData().data(ITEM_MIME)).decode()
         p = ev.position()
         free = bool(ev.modifiers() & Qt.KeyboardModifier.AltModifier)
@@ -483,7 +584,12 @@ class MujocoViewport(QOpenGLWidget):
         self.cancel_drop()
 
     def dropEvent(self, ev) -> None:
-        if self.commit_drop():
+        f = None if ev.mimeData().hasFormat(ITEM_MIME) else self._cad_file(ev.mimeData())
+        if f:
+            ev.acceptProposedAction()
+            p = ev.position()
+            self.cad_dropped.emit(f, p.x(), p.y())
+        elif self.commit_drop():
             ev.acceptProposedAction()
         self.setFocus()
 
@@ -516,6 +622,11 @@ class MujocoViewport(QOpenGLWidget):
         self.cam.azimuth, self.cam.elevation = az, el
         self.update()
 
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        if self.program is not None:
+            self.program.badges.setGeometry(self.rect())
+
     def wheelEvent(self, ev) -> None:
         steps = ev.angleDelta().y() / 120.0
         mujoco.mjv_moveCamera(self.session.engine.model, mujoco.mjtMouse.mjMOUSE_ZOOM,
@@ -526,10 +637,11 @@ class MujocoViewport(QOpenGLWidget):
         k, mods = ev.key(), ev.modifiers()
         sel = self.selected if self.selected in self.session.cell.objects else None
         run = self.session.stack.run
+        if self._program_active() and self.program.key(ev):
+            self.update()
+            return
         try:
-            if k == Qt.Key.Key_G:
-                self.ghost_enabled = not self.ghost_enabled
-            elif k == Qt.Key.Key_F:
+            if k == Qt.Key.Key_F:
                 self.frame(sel)
             elif k == Qt.Key.Key_Escape and sel:
                 self.set_selected(None)

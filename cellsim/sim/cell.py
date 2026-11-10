@@ -16,12 +16,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-CELL_FORMAT_VERSION = 1
+CELL_FORMAT_VERSION = 2   # 2: + robot programs
 
 #: Object kinds the scene builder knows how to compile, with default params.
 KIND_DEFAULTS: dict[str, dict[str, Any]] = {
     "robot": {"model": "UR10e"},
-    "box": {"size": [0.3, 0.2, 0.2], "mass": 2.0, "color": [0.76, 0.6, 0.42, 1.0], "dynamic": True},
+    # parts (see parts.py): colour comes from the material unless "color" is set
+    "box": {"size": [0.3, 0.2, 0.2], "mass": 2.0, "material": "cardboard", "dynamic": True},
+    "bottle": {"size": [0.09, 0.09, 0.3], "diameter": 0.09, "mass": 1.6, "material": "PET", "dynamic": True},
+    "tray": {"rows": 3, "cols": 4, "item_diameter": 0.065, "item_height": 0.205, "wrap": "tray", "mass": 6.5,
+             "material": "PET", "dynamic": True},
+    "bag": {"size": [0.7, 0.45, 0.14], "mass": 25.0, "material": "woven sack", "dynamic": True},
+    "mesh": {"size": [0.1, 0.1, 0.1], "mass": 1.0, "material": "steel", "dynamic": True},
     "table": {"size": [1.2, 0.8, 0.75], "color": [0.55, 0.57, 0.6, 1.0]},
     "pedestal": {"size": [0.4, 0.4, 0.6], "color": [0.25, 0.27, 0.3, 1.0]},
     "pallet": {"size": [1.2, 0.8, 0.144], "color": [0.72, 0.56, 0.38, 1.0]},
@@ -65,6 +71,8 @@ class CellObject:
 class Cell:
     name: str = "Untitled cell"
     objects: dict[str, CellObject] = field(default_factory=dict)
+    #: robot id -> program dict (see ``program.py``); plain JSON, edited by commands
+    programs: dict[str, dict] = field(default_factory=dict)
     _counter: int = 0
 
     # ---- ids / lookup -------------------------------------------------------
@@ -88,7 +96,8 @@ class Cell:
     def to_dict(self) -> dict:
         return {"format": "cellsim.cell", "version": CELL_FORMAT_VERSION, "name": self.name,
                 "counter": self._counter,
-                "objects": [o.to_dict() for o in self.objects.values()]}
+                "objects": [o.to_dict() for o in self.objects.values()],
+                "programs": copy.deepcopy(self.programs)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Cell":
@@ -98,6 +107,8 @@ class Cell:
         for od in d.get("objects", []):
             o = CellObject.from_dict(od)
             cell.objects[o.id] = o
+        cell.programs = {rid: copy.deepcopy(p) for rid, p in (d.get("programs") or {}).items()
+                         if rid in cell.objects}
         cell._counter = int(d.get("counter", len(cell.objects)))
         return cell
 
@@ -111,3 +122,4 @@ class Cell:
     def replace_with(self, other: "Cell") -> None:
         """Swap contents in place (front-ends hold a reference to this object)."""
         self.name, self.objects, self._counter = other.name, other.objects, other._counter
+        self.programs = other.programs

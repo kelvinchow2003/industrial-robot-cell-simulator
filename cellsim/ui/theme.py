@@ -10,6 +10,7 @@ BG = "#f4f5f7"
 STYLE = f"""
 * {{ font-family: 'Segoe UI'; font-size: 10pt; color: {TEXT}; }}
 QMainWindow, QWidget#central {{ background: {BG}; }}
+QDialog {{ background: {PANEL}; }}
 
 /* top bar */
 QFrame#topbar {{ background: {PANEL}; border-bottom: 1px solid {BORDER}; }}
@@ -69,6 +70,32 @@ QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ width: 8px; background: transparent; }}
 QScrollBar::handle:vertical {{ background: #d5dae1; border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+
+/* program mode */
+QPushButton#bigAction {{ border: none; border-radius: 10px; padding: 11px 12px; background: {ACCENT}; color: white;
+                         font-weight: 700; text-align: left; }}
+QPushButton#bigAction:hover {{ background: #1a5fd0; }}
+QFrame#block {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; }}
+QFrame#block:hover {{ border-color: {ACCENT}; background: #f5f8ff; }}
+QFrame#bottom {{ background: {PANEL}; border-top: 1px solid {BORDER}; }}
+QWidget#stripRow {{ background: {PANEL}; }}
+QFrame#stepCard {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 11px; }}
+QFrame#stepCard:hover {{ border-color: #cfd5dc; }}
+QFrame#stepCard[level="warn"] {{ background: #fdf2df; border-color: #e8c27e; }}
+QFrame#stepCard[level="bad"] {{ background: #fde8e8; border-color: #e8a3a3; }}
+QFrame#stepCard[sel="true"] {{ border: 2px solid {ACCENT}; }}
+QLabel#cardTitle {{ font-weight: 600; }}
+QLabel#cardNum {{ color: {MUTED}; font-size: 8pt; font-weight: 700; }}
+QLabel#cardSub {{ color: #4a5664; font-size: 8.5pt; }}
+QLabel#cardWarn {{ color: #8a5a12; font-size: 8.5pt; }}
+QLabel#cardBad {{ color: #a12d2d; font-size: 8.5pt; }}
+QLabel#dropCard {{ border: 1px dashed #cfd5dc; border-radius: 11px; color: {MUTED}; background: transparent; }}
+QFrame#dropMarker {{ background: {ACCENT}; border-radius: 1px; }}
+QSlider::groove:horizontal {{ height: 4px; background: #e3e6ea; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -6px 0; border-radius: 7px; background: {PANEL};
+                              border: 2px solid {ACCENT}; }}
+QCheckBox {{ spacing: 6px; }}
 
 /* overlays on the 3D view */
 QFrame#float {{ background: rgba(255,255,255,0.94); border: 1px solid {BORDER}; border-radius: 10px; }}

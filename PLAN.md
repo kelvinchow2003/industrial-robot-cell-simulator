@@ -421,3 +421,104 @@ UR GUI Simulator modules ported in Phase 1.
 3. `QDoubleSpinBox` collapses its editor to 1 px under the flat QSS; a plain `QLineEdit` number field is simpler and looks right.
 4. Qt 6 `quit()` sends close events — an "unsaved changes" dialog will block scripted runs; clear the dirty flag first.
 5. UR20/UR30 meshes have no material colours; they render link-grey until we get coloured sources.
+
+---
+
+## 11. Phase 2 results (2026-11-09)
+
+| Target | Result |
+|---|---|
+| **Drag the tool with a ghost** | Program mode: grab the blue handle on the TCP and drag (horizontal plane, Shift = vertical, keeps orientation). A ghost robot previews the pose in green / amber / red with a one-line reason next to the cursor ("Out of reach — 120 mm too far for the UR10e", "Close to a singularity — the tool is right above the base…"). A reach circle at tool height shows the envelope; the tool snaps onto part tops (Alt = free). Let go = one undoable move; red = nothing changes. R turns the tool 90°. |
+| **Waypoint markers** | Numbered badges on the planned TCP path, coloured by step type / status. Click = select its card; drag = move the waypoint, which re-ties itself to whatever it now sits over. |
+| **Program strip + blocks** | Bottom strip of cards (title, subtitle, status, number). Drag to reorder, drop Move / Pick / Place / Wait blocks exactly where they land, click to select (3D highlights it). Cards turn amber / red with the reason. The Inspector shows step fields (motion, speed, tied-to, "Move robot here", Advanced X/Y/Z/turn) or, with no step selected, the robot (tool X/Y/Z, joint sliders, Home, Add waypoint). |
+| **3-click pick & place** | Click a part, click where it goes (or drag it there, or use the ✨ button). Six cards appear — move above, pick, lift, move above target, place, retract — tied to the part and the target, so moving either keeps the program right. Pick / Place blocks run the half flows. |
+| **Run / step / timeline / cycle time** | Play (from any mode) switches to Run and runs every program with physics: Pause, Reset, Next step, speed ¼–4×, Loop, and a timeline with one lane per robot (click / drag to scrub; it re-simulates deterministically). Shows cycle time, places / hour, missed picks and knocked parts. Present mode loops the cycle and shows cycle time + throughput. |
+| **URScript export** | Panel button and `export_urscript`: movej / movel in the controller base frame, `set_tcp`, vacuum on DO 0, unreachable steps commented out with the reason. |
+| **Claude does it** | 39 MCP tools (+15): `generate_pick_place`, `get_program` (status + plain reason per step), `run_program` (cycle time, grips, missed picks, knocked parts, part positions), `jog_tool`, `check_reach`, `add_waypoint`, `add_wait`, `edit_step`, `move_step`, `remove_step`, `clear_program`, `set_program_settings`, `set_robot_joints`, `get_report`, `export_urscript`. Verified with a real MCP client, headless **and** live against the app. |
+| Tests | 46 pass (`tests/test_program.py`: physics pick & place, undo / redo, tied waypoints follow objects, red reasons, jog + waypoint, step edits, missed pick, URScript, save / open, step / seek, API, travel-height regression). The app self-test drives everything with real mouse events: 3 clicks → 6 reachable steps, and the run stacks the carton on another one within 0.1 mm; ~46 fps mean. |
+
+How it works: programs are plain JSON on the Cell (`cell.programs[robot]`). Every
+motion step is one waypoint tied to an object frame (`sim/program.py`). `sim/planner.py`
+turns them into a joint trajectory sampled every 20 ms: synchronised trapezoidal joint
+moves, Cartesian straight lines with chained IK, fast-then-slow pick / place descents
+and a grip dwell. It explains every step it can't do. `sim/runner.py` drives the arms
+along it inside the physics, and switches the assisted-grasp weld on only if a part
+is really under the cup. Headless physics runs at ~40× real time.
+
+**Lessons:**
+1. A free (joint-space) move from a high pick to a low place dips diagonally and drags the carried part through neighbours. Physics hides scrapes against static things (the table). So the generator uses **one safe travel height** that clears both ends, and the planner sweeps the carried part's box along every move and warns ("Carton 4 would hit Table on the way").
+2. Driving the arm through the position actuators lags ~0.15 rad at 1.5 rad/s with UR-like gains. Writing qpos / qvel along the plan each physics step gives exact paths and cycle times, and the parts stay fully dynamic.
+3. MuJoCo weld `eq_data` = anchor(3), relative position(3), relative quaternion(4), torque scale. Set them from the live poses at grip time and the part doesn't jump.
+4. Window-level `QShortcut`s (Space, Esc) fire before the 3D view's key handler, so route them by mode in the main window.
+5. `np.cross` on 3-vectors is ~10× slower than writing it out. Doing that (and reusing the FK frames for the Jacobian) made IK fast enough for live ghost colouring (~1.5 ms).
+6. After `setParent(None)` a layout item's `widget()` is gone, so take the widget first.
+
+**Not yet / known limits:**
+- Planning a 6-step program takes ~0.13 s. That's fine now; palletizing needs incremental planning.
+- Only the carried part is sweep-checked, not the arm itself. The collision-aware posture optimizer is still to port.
+- No blend radii or "smooth" moves yet.
+- Rotation is the R key, not a ring gizmo.
+- The URScript base frame (ROS base_link turned 180°) should be confirmed on a real controller.
+- The < 2 min first-time-user test needs a real person.
+
+---
+
+## 12. Phase 3 results (2026-11-09)
+
+| Target | Result |
+|---|---|
+| **Part generators** | Library tiles and `add_part`: carton, small box, bottle (1.5 L PET), can, bottle tray (N×M in a tray), shrink pack (film-wrapped), 25 kg sack. Each has a material (cardboard, plastic, PET, glass, aluminium, steel, wood, rubber, woven / paper sack) that sets friction, bounce and colour. Trays rebuild from rows / columns / bottle size; sacks use soft contacts and look like a rounded, slightly domed bag. Trays and sacks can be stacked on. |
+| **CAD import dialog** | Library button "Import CAD part…" or drag a STEP / STL / OBJ from Explorer onto the scene. The dialog has a shaded preview, the size (units auto-detected, changeable), orientation (Z / Y up), weight (suggested from the material's density), material, collision mode, and a top view where you click the grasp point. The part becomes a library tile with its own thumbnail; dropped files are placed where they were dropped. |
+| **Weight → inertia** | Inertia comes from the mesh at uniform density and is stored per kg, so MuJoCo gets exactly the typed weight. **A STEP part at 2.5 kg reads 2.5 kg in MuJoCo**, and its inertia matches the textbook cylinder formula within 2 %. |
+| **Collision fitting** | Automatic and cached: a box or cylinder primitive if the part is one, else its convex hull if it's nearly convex, else CoACD convex pieces (an L-bracket → 2+ pieces, stands still). Any mode can be forced. |
+| **Grasp points** | Per part (`grasp`, part frame). Default: the top above the footprint centre, found by a vertical ray cast. The planner, pick & place generator, runner and tool snapping all use it, so a flanged hub can be picked by its flange. |
+| **6-layer stack stable** | 24 cartons, 6 layers on an EUR pallet: max drift 0.35 mm after 5 s. |
+| **Claude** | 42 MCP tools (+3): `import_part(path, mass_kg, material, units, up, collision, on/x/y)`, `add_part`, `set_grasp_point`; `set_object` takes material / diameter / rows / cols; `list_library` lists imported parts and materials. Verified with a real MCP client: a STEP file imported by path weighs 2.5 kg in MuJoCo and gets picked and placed. |
+| Tests | 52 pass (+6 in `tests/test_parts.py`). Every part kind was picked and placed under physics to within ~2 mm. The app self-test imports a STEP part through the dialog with a clicked grasp point (3.2 kg in MuJoCo, 2 convex pieces, stands within 0.03 mm). |
+
+Imported parts live in `%APPDATA%/CellSim/parts/<key>/` (part.json, visual / collision
+STL, thumbnail; `$CELLSIM_PARTS` overrides). Cells refer to them by key; on a PC
+without that part the cell still opens and the part shows as a red box.
+
+**Lessons:**
+1. trimesh's ray casting needs `rtree`; a vertical ray cast in numpy (barycentric over all triangles) is a few lines and fast enough for 40k faces.
+2. The OCP build here names it `TopoDS.Face`, not `TopoDS.Face_s` — look up both.
+3. With an explicit `<inertial>` on the body, every geom can be massless, so collision pieces never distort the mass the user typed. Mesh assets use `inertia="convex"` so open meshes still compile.
+4. Qt dialogs don't inherit the main window's background, so style `QDialog` explicitly or Windows dark mode bleeds through.
+
+**Not yet / known limits:**
+- Sacks are a soft box with a sack look; real bag deformation (`flexcomp`) is v1.1.
+- Parts are always upright: no tipped or rotated CAD orientation beyond Z / Y up.
+- Imported parts aren't embedded in the `.cell` file, so a cell shared to another PC needs the part folder too.
+- The import dialog fits collision when you press "Add" (CoACD can take ~5 s on a complex part).
+
+
+---
+
+## 13. Phase 4 results (2026-11-09)
+
+| Target | Result |
+|---|---|
+| **Gripper library** | Six built-in grippers, each with a library tile, thumbnail, weight, TCP and rated load: **vacuum cup** (Ø76, 0.6 kg — the old default), **4-cup vacuum** (300×200 frame), **2-zone foam pad** (500×340), **parallel jaw** (0–120 mm), **Robotiq 2F-85** (Menagerie's model, linkage and all; ctrl→gap calibrated, 0–85 mm), **bag clamp** (side plates + tines for sacks). The jaw, 2F-85 and clamp fingers close to the part's width. |
+| **Mounting** | Drag a gripper tile onto a robot (green halo on the flange it will go to), double-click it with a robot selected, or pick it in the Inspector's new Gripper section. The Inspector shows grasp mode, weight, TCP, stroke / pad, rated load and the payload left for the part. One `mount_gripper` command does all of it, with undo. |
+| **What fits what** | Plain reasons instead of silent failures: "Bottle is 90 mm wide — the Robotiq 2F-85 opens to 85 mm", "Vacuum leaks through a woven sack — use the Foam pad or the Bag clamp", "made for sacks and cartons, not a bottle", "too small for the 4-cup vacuum". A jaw grips below the top and turns 90° when the part only fits across its length. The gripper's weight counts against the robot's payload ("Sack (25 kg) + the Bag clamp (4.5 kg) = 29.5 kg"). |
+| **Gripper swap keeps the program** | Changing the gripper re-fits every pick (and its approach / lift) to the new grasp, and every place so the part still lands on the same spot. It works from where each pick actually *is*, so hand-taught offsets on a carton's face survive. Picks the new gripper can't do come back as warnings. |
+| **Assisted / physical grasp** | Both hold the part with a weld, so carries are stable. The weld's force and torque are measured every step (30 ms low-pass), against what the gripper can hold: vacuum force for pull-off, × friction for sliding, × pad size for peeling; or squeeze × friction on two fingers. **Physical** mode lets go when the load passes 100 %, and the report says why ("Carton tipped out: needed 6.5 N·m, the Vacuum cup holds 5.2 N·m"). Every run reports each carry's **peak grip load %** and which limit. |
+| **Custom CAD gripper** | Inspector → "Custom gripper from CAD…": a wizard with a 3D preview of it hanging under the flange, tool direction (±X/Y/Z), units, type (vacuum / jaw / clamp), weight (estimated from volume), stroke and rated load, and a side view where you **click the TCP**. It becomes a Grippers tile (thumbnail included) and is mounted. A cell that uses one opens on another PC with a red stand-in. |
+| **URScript** | `set_tcp` with the gripper's full TCP, `set_payload` with the gripper alone and with the gripper + part after each pick, and gripper-named I/O comments ("Robotiq 2F-85: close"). |
+| **Claude** | 45 MCP tools (+3): `mount_gripper(gripper, robot, grasp_mode, tcp_*_mm, mass_kg)`, `get_gripper`, `import_gripper(path, type, axis, tcp_*_mm, mass_kg, stroke_mm, mount_on)`. `list_library` lists grippers with weight / stroke / rated load, `get_state` shows each robot's gripper, `run_program` reports grip loads and drops. Verified with a real MCP client, headless **and** live against the app. |
+| Tests | 75 pass (+23 in `tests/test_grippers.py`): every gripper builds in both modes with TCP = kinematics; every gripper picks and places a suitable part in both modes (lands within 6 mm, load < 100 %); refusals; payload; swap + re-fit + undo; physical drop; legacy `tool_length`; URScript; custom CAD gripper by path; the API. The app self-test drops the 2F-85 on the robot, makes a custom gripper in the wizard (TCP clicked) and runs it in physical mode. |
+
+**Lessons:**
+1. Adhesion-based vacuum was fragile: one contact patch lets a carton pivot and peel off while the arm is teleported along its path. A **force-limited weld** is stable, deterministic, and still honest. It answers the real question, "is this gripper strong enough for this part at this speed?", and it gives a number to show.
+2. The planned path's 20 ms samples give one-step acceleration spikes in the weld force, so the load must be filtered (30 ms here) or every carry reads as overloaded.
+3. Read a robot's joint and actuator names **before** adding the gripper to its spec: finger joints and the 2F-85's linkage would otherwise be driven as arm joints.
+4. Attaching Menagerie's 2F-85 warns about `impratio` / `cone`; set the child spec's options to the cell's before `attach`.
+5. Re-fit from where a pick actually is, not from where the old gripper would have put it. A pick left behind by a gripper that couldn't do it otherwise gets shifted into thin air.
+
+**Not yet / known limits:**
+- Gripper geoms don't collide (as before: the weld holds, fingers are animated). A gripper sweeping through a neighbouring part isn't caught; the planner's carried-part check still is.
+- Foam-pad zones are drawn and kept as separate pad bodies, but always switch together; zone-by-zone picking comes with multi-pick in Phase 5.
+- Custom CAD grippers are one rigid mesh: a CAD jaw's fingers don't move.
+- Grip capacity uses the part material's friction against the pad, and simple pad-size lever arms. Good for "comfortable / marginal / too weak", not a vendor sizing tool.
+- The planner still doesn't check the arm itself against tables (Phase 2 limit). A short tool can sweep a part off a table that sits too close to the robot.

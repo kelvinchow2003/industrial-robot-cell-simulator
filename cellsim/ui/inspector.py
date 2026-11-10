@@ -14,11 +14,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxL
                                QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from ..session import Session
-from ..sim import snapping
+from ..sim import grippers, parts, snapping
 from ..sim.commands import CommandError
 from ..sim.library import ROBOTS
 
-KIND_LABEL = {"robot": "Robot", "box": "Part", "table": "Table", "pedestal": "Pedestal", "pallet": "Pallet"}
+KIND_LABEL = {"robot": "Robot", "box": "Carton", "bottle": "Bottle / can", "tray": "Multi-pack", "bag": "Sack",
+              "mesh": "CAD part", "table": "Table", "pedestal": "Pedestal", "pallet": "Pallet"}
 
 
 class NumberField(QLineEdit):
@@ -58,6 +59,7 @@ def _spin(lo, hi, decimals=0, suffix="", step=10.0) -> NumberField:
 class Inspector(QFrame):
     status = Signal(str)
     selection_request = Signal(object)
+    gripper_import_requested = Signal(str)     # robot id: open the custom gripper wizard
 
     def __init__(self, session: Session, parent=None):
         super().__init__(parent, objectName="panelRight")
@@ -138,7 +140,8 @@ class Inspector(QFrame):
         if self.oid is not None and self.oid not in cell.objects:
             self.oid = None
         obj = cell.objects.get(self.oid) if self.oid else None
-        shape = ("cell",) if obj is None else (obj.id, obj.kind, obj.params.get("model"), self._advanced_open)
+        shape = ("cell",) if obj is None else (obj.id, obj.kind, obj.params.get("model"), self._advanced_open,
+                                               len(grippers.GRIPPERS))
         if shape != self._shape:
             self._shape = shape
             self._clear()
@@ -194,18 +197,54 @@ class Inspector(QFrame):
             self._row(("Model", combo))
             self._fields["specs"] = QLabel(objectName="subtle")
             self.col.addWidget(self._fields["specs"])
+            self._build_gripper()
         else:
             self._section("Size")
-            sx, sy, sz = (_spin(10, 10000, 0, " mm") for _ in range(3))
-            for i, w in enumerate((sx, sy, sz)):
-                w.editingFinished.connect(lambda i=i, w=w: self._commit_size(i, w.value()))
-            self._fields.update(sx=sx, sy=sy, sz=sz)
-            self._row(("Length", sx), ("Width", sy), ("Height", sz))
-            if obj.kind == "box":
+            if obj.kind == "bottle":
+                dia, sz = _spin(5, 1000, 0, " mm"), _spin(5, 3000, 0, " mm")
+                dia.editingFinished.connect(lambda: self._commit_params({"diameter": dia.value() / 1000}))
+                sz.editingFinished.connect(lambda: self._commit_size(2, sz.value()))
+                self._fields.update(dia=dia, sz=sz)
+                self._row(("Diameter", dia), ("Height", sz))
+            elif obj.kind == "tray":
+                rows, cols = _spin(1, 12, 0, ""), _spin(1, 12, 0, "")
+                rows.editingFinished.connect(lambda: self._commit_params({"rows": int(rows.value())}))
+                cols.editingFinished.connect(lambda: self._commit_params({"cols": int(cols.value())}))
+                idia, ih = _spin(10, 500, 0, " mm"), _spin(10, 1000, 0, " mm")
+                idia.editingFinished.connect(lambda: self._commit_params({"item_diameter": idia.value() / 1000}))
+                ih.editingFinished.connect(lambda: self._commit_params({"item_height": ih.value() / 1000}))
+                self._fields.update(rows=rows, cols=cols, idia=idia, ih=ih)
+                self._row(("Rows", rows), ("Columns", cols))
+                self._row(("Bottle Ø", idia), ("Bottle height", ih))
+                wrap = QComboBox()
+                wrap.addItem("In a tray", "tray")
+                wrap.addItem("Shrink-wrapped", "shrink")
+                wrap.activated.connect(lambda i: self._commit_params({"wrap": wrap.itemData(i)}))
+                self._fields["wrap"] = wrap
+                self._row(("Pack", wrap))
+                self._fields["size_lbl"] = QLabel(objectName="subtle")
+                self.col.addWidget(self._fields["size_lbl"])
+            elif obj.kind == "mesh":
+                self._fields["size_lbl"] = QLabel(objectName="subtle")
+                self._fields["size_lbl"].setWordWrap(True)
+                self.col.addWidget(self._fields["size_lbl"])
+            else:
+                sx, sy, sz = (_spin(10, 10000, 0, " mm") for _ in range(3))
+                for i, w in enumerate((sx, sy, sz)):
+                    w.editingFinished.connect(lambda i=i, w=w: self._commit_size(i, w.value()))
+                self._fields.update(sx=sx, sy=sy, sz=sz)
+                self._row(("Length", sx), ("Width", sy), ("Height", sz))
+            if parts.is_part(obj):
                 mass = _spin(0.01, 2000, 2, " kg", 0.5)
                 mass.editingFinished.connect(lambda: self._commit_params({"mass": mass.value()}))
                 self._fields["mass"] = mass
-                self._row(("Weight", mass))
+                mat = QComboBox()
+                for m in parts.MATERIALS:
+                    mat.addItem(m, m)
+                mat.setToolTip("Sets friction and how bouncy contacts are")
+                mat.activated.connect(lambda i: self._commit_params({"material": mat.itemData(i)}))
+                self._fields["material"] = mat
+                self._row(("Weight", mass), ("Material", mat))
                 dyn = QCheckBox("Physics (falls, stacks, tips)")
                 dyn.toggled.connect(lambda v: self._commit_params({"dynamic": bool(v)}))
                 self._fields["dynamic"] = dyn
@@ -252,6 +291,56 @@ class Inspector(QFrame):
             self._fields.update(pz=pz, yaw=yaw)
             self._row(("Z (height)", pz), ("Yaw", yaw))
 
+    def _build_gripper(self) -> None:
+        """Gripper on the robot's flange: which one, grasp mode, what it adds up to."""
+        self._section("Gripper")
+        grippers.load_custom()
+        combo = QComboBox()
+        for g in grippers.GRIPPERS.values():
+            combo.addItem(f"{g.title}   ·   {g.subtitle}", g.key)
+        combo.setToolTip("Or drag a gripper from the library onto the robot")
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(12)          # long custom names must not widen the panel
+        combo.activated.connect(lambda i: self._mount({"gripper": combo.itemData(i)}))
+        self._fields["gripper"] = combo
+        self.col.addWidget(combo)
+        modes = QHBoxLayout()
+        modes.setSpacing(4)
+        modes.addWidget(QLabel("Grasp", objectName="subtle"))
+        for key, txt, tip in (("assisted", "Assisted", "Holds whatever it closes on — the demo default"),
+                              ("physical", "Physical", "Lets go when the load is more than the cups / fingers "
+                                                       "can hold — for engineering checks")):
+            b = QPushButton(txt, objectName="chip", checkable=True, autoExclusive=True)
+            b.setToolTip(tip)
+            b.setMinimumWidth(b.fontMetrics().horizontalAdvance(txt) + 26)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda _=False, k=key: self._mount({"mode": k}))
+            self._fields["mode_" + key] = b
+            modes.addWidget(b)
+        modes.addStretch(1)
+        self.col.addLayout(modes)
+        self._fields["grip_lbl"] = QLabel(objectName="subtle")
+        self._fields["grip_lbl"].setWordWrap(True)
+        self.col.addWidget(self._fields["grip_lbl"])
+        imp = QPushButton("⤓  Custom gripper from CAD…", objectName="ghost")
+        imp.setToolTip("STEP, STL or OBJ: set the TCP, type and weight, then it's in the library")
+        imp.clicked.connect(lambda: self.gripper_import_requested.emit(self.oid or ""))
+        self.col.addWidget(imp)
+
+    def _mount(self, args: dict) -> None:
+        try:
+            res = self.session.stack.run("mount_gripper", {"robot": self.oid, **args})
+        except CommandError as e:
+            self.status.emit(str(e))
+            self.refresh()
+            return
+        msg = f"{res['title']} on {self.oid}"
+        if res.get("steps_refitted"):
+            msg += f" · {res['steps_refitted']} program steps re-fitted"
+        if res.get("warnings"):
+            msg += " · ⚠ " + "; ".join(res["warnings"])
+        self.status.emit(msg)
+
     def _toggle_advanced(self) -> None:
         self._advanced_open = not self._advanced_open
         self.refresh()
@@ -289,12 +378,44 @@ class Inspector(QFrame):
             e = ROBOTS[obj.params["model"]]
             self._set("model", e.model)
             self._set("specs", f"Payload {e.payload_kg:g} kg  ·  Reach {e.reach_m * 1000:.0f} mm")
+            g, cfg = grippers.of_robot(obj.params), grippers.config(obj.params)
+            self._set("gripper", g.key)
+            for k in grippers.MODES:
+                w = self._fields.get("mode_" + k)
+                if w is not None:
+                    w.setChecked(cfg["mode"] == k)
+            what = (f"pad {g.pad[0] * 1000:.0f}×{g.pad[1] * 1000:.0f} mm" if g.type == "vacuum" and g.look != "cup"
+                    else f"cup Ø{g.pad[0] * 1000:.0f}" if g.type == "vacuum" else f"opens {g.stroke * 1000:.0f} mm")
+            left = e.payload_kg - g.mass
+            self._set("grip_lbl", f"{g.mass:g} kg · TCP {g.length * 1000:.0f} mm · {what} · holds up to "
+                                  f"{g.max_part_kg:g} kg<br>Leaves <b>{left:g} kg</b> of the {e.model}'s payload "
+                                  f"for the part")
         else:
-            for k, v in zip(("sx", "sy", "sz"), obj.params["size"]):
+            p = obj.params
+            for k, v in zip(("sx", "sy", "sz"), p["size"]):
                 self._set(k, v * 1000)
-            if obj.kind == "box":
-                self._set("mass", obj.params.get("mass", 1.0))
-                self._set("dynamic", obj.params.get("dynamic", True))
+            dims = " × ".join(f"{v * 1000:.0f}" for v in p["size"])
+            if obj.kind == "bottle":
+                self._set("dia", p["size"][0] * 1000)
+            elif obj.kind == "tray":
+                self._set("rows", p["rows"])
+                self._set("cols", p["cols"])
+                self._set("idia", p["item_diameter"] * 1000)
+                self._set("ih", p["item_height"] * 1000)
+                self._set("wrap", p.get("wrap", "tray"))
+                self._set("size_lbl", f"Pack {dims} mm · {p['rows'] * p['cols']} bottles")
+            elif obj.kind == "mesh":
+                from ..sim import cad_import
+                e = cad_import.load_entry(p.get("part", ""))
+                g = parts.grasp_local(obj)
+                src = (f"Imported from {e['source'].replace(chr(92), '/').split('/')[-1]} · collision: "
+                       f"{e['collision_note']}" if e else "⚠ Part file missing from this PC's library — shown as a box")
+                self._set("size_lbl", f"{dims} mm<br>{src}<br>Grasp point {g[0] * 1000:.0f}, {g[1] * 1000:.0f}, "
+                                      f"{g[2] * 1000:.0f} mm")
+            if parts.is_part(obj):
+                self._set("mass", p.get("mass", 1.0))
+                self._set("material", p.get("material") or parts.DEFAULT_MATERIAL[obj.kind])
+                self._set("dynamic", p.get("dynamic", True))
         self._set("px", obj.pose.pos[0] * 1000)
         self._set("py", obj.pose.pos[1] * 1000)
         self._set("pz", obj.pose.pos[2] * 1000)

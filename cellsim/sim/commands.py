@@ -39,6 +39,8 @@ class Command:
     #: True when the change alters model structure (needs a MuJoCo rebuild),
     #: False when it only moves things (a cheap pose update is enough).
     structural: ClassVar[bool] = True
+    #: True when it changes a robot's rest pose (the engine re-poses the arms)
+    robot_pose: ClassVar[bool] = False
 
     def do(self, cell: Cell) -> Any:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -92,6 +94,14 @@ def _unique_name(cell: Cell, base: str) -> str:
     return f"{base} {k}"
 
 
+def _normalize_part(kind: str, params: dict) -> None:
+    from . import parts
+    try:
+        parts.normalize(kind, params)
+    except (ValueError, KeyError, TypeError) as e:
+        raise CommandError(str(e.args[0]) if e.args else str(e)) from None
+
+
 def _check_robot_model(params: dict) -> None:
     from .library import resolve_robot  # local import keeps cell/commands MuJoCo-free
     try:
@@ -118,13 +128,15 @@ class AddObject(Command):
 
     def do(self, cell: Cell) -> dict:
         from . import snapping
-        from .library import ITEMS_BY_KEY
+        from .library import ITEMS_BY_KEY, find_item
         kind, params, title = self.kind, {}, None
         if self.item is not None:
-            it = ITEMS_BY_KEY.get(str(self.item).lower())
+            it = find_item(self.item)
             if it is None:
                 raise CommandError(f"Unknown library item '{self.item}'. Known: {sorted(ITEMS_BY_KEY)}")
             kind, params, title = it.kind, copy.deepcopy(it.params), it.title
+            if kind == "gripper":
+                raise CommandError(f"{it.title} is a gripper — mount it on a robot with mount_gripper")
         kind = kind or "box"
         if kind not in KIND_DEFAULTS:
             raise CommandError(f"Unknown kind '{kind}'. Known: {sorted(KIND_DEFAULTS)}")
@@ -133,6 +145,7 @@ class AddObject(Command):
         full.update(copy.deepcopy(self.params or {}))
         if kind == "robot":
             _check_robot_model(full)
+        _normalize_part(kind, full)
         pos = _vec3(self.pos or [0, 0, 0], "pos")
         if self.on:
             try:
@@ -216,6 +229,7 @@ class RemoveObject(Command):
     id: str = ""
     _obj: dict | None = None
     _index: int = 0
+    _program: dict | None = None
 
     def do(self, cell: Cell) -> dict:
         try:
@@ -225,12 +239,15 @@ class RemoveObject(Command):
         self._index = list(cell.objects).index(self.id)
         self._obj = obj.to_dict()
         del cell.objects[self.id]
+        self._program = cell.programs.pop(self.id, None)     # a robot's program goes with it
         return {"removed": self.id}
 
     def undo(self, cell: Cell) -> None:
         items = list(cell.objects.items())
         items.insert(self._index, (self.id, CellObject.from_dict(self._obj)))
         cell.objects = dict(items)
+        if self._program is not None:
+            cell.programs[self.id] = self._program
 
 
 @register
@@ -339,13 +356,20 @@ class SetParams(Command):
                 new["size"] = size
             if "mass" in new and not float(new["mass"]) > 0:
                 raise CommandError("mass must be positive")
+            if "material" in new and "color" not in new:
+                obj.params.pop("color", None)            # the new material brings its colour
             if obj.kind == "robot" and "model" in new:
                 _check_robot_model(new)
                 if self.object_name is None and obj.name.split(" ")[0] == obj.params.get("model"):
                     obj.name = _unique_name(cell, new["model"])   # keep "UR10e" labels honest
             old_top = snapping.top_z(obj)
             self._riders = {r: cell.get(r).pose.to_dict() for r in snapping.riders(cell, self.id)}
-            obj.params.update(new)
+            merged = {**obj.params, **new}
+            if obj.kind == "bottle" and "size" in new and "diameter" not in new:
+                merged["diameter"] = merged["size"][0]
+            _normalize_part(obj.kind, merged)
+            obj.params.clear()
+            obj.params.update(merged)
             dz = snapping.top_z(obj) - old_top           # taller pedestal lifts its robot
             for rid in self._riders:
                 cell.objects[rid].pose.pos[2] += dz
@@ -358,6 +382,525 @@ class SetParams(Command):
         for rid, rp in (getattr(self, "_riders", None) or {}).items():
             if rid in cell.objects:
                 cell.objects[rid].pose = Pose.from_dict(rp)
+
+
+# --------------------------------------------------------------------------- grippers (Phase 4)
+@register
+@dataclass
+class MountGripper(Command):
+    name: ClassVar[str] = "mount_gripper"
+    summary: ClassVar[str] = ("Mount a gripper on a robot's flange and/or configure it. `gripper` = library key "
+                              "(vacuum_cup, vacuum_quad, vacuum_foam, jaw, robotiq_2f85, bag_clamp, custom_…); "
+                              "omit it to keep the current one. `mode` = 'assisted' (weld when it closes on a "
+                              "part — demo default) or 'physical' (vacuum adhesion / finger friction only). "
+                              "`tcp` = [x, y, z] m from the flange, `mass` = kg (override the gripper's own). "
+                              "Existing pick & place steps are re-fitted to the new gripper.")
+    robot: str | None = None
+    gripper: str | None = None
+    mode: str | None = None
+    tcp: list | None = None
+    mass: float | None = None
+    _before: dict | None = None
+    _prog: dict | None = None
+    _rid: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import grippers as G
+        from . import planner
+        rob = _robot(cell, self.robot or self._rid)
+        self._rid = rob.id
+        cfg = G.config(rob.params)
+        if self.gripper is not None:
+            try:
+                key = G.resolve(self.gripper).key
+            except KeyError as e:
+                raise CommandError(str(e.args[0])) from None
+            if key != cfg["key"]:
+                cfg = {"key": key, "mode": cfg.get("mode", "assisted")}      # a new gripper: its own TCP / weight
+        if self.mode is not None:
+            cfg["mode"] = str(self.mode).lower()
+        if self.tcp is not None:
+            cfg["tcp"] = _vec3(self.tcp, "tcp")
+        if self.mass is not None:
+            cfg["mass"] = float(self.mass)
+        try:
+            cfg = G.check_config(cfg)
+        except (ValueError, KeyError) as e:
+            raise CommandError(str(e.args[0])) from None
+        self._before = copy.deepcopy(rob.params)
+        self._prog = copy.deepcopy(cell.programs.get(rob.id))
+        rob.params["gripper"] = cfg
+        rob.params.pop("tool_length", None)
+        new = G.of_robot(rob.params)
+        refit, warnings = planner.refit_program(cell, rob.id, new)
+        return {"robot": rob.id, **G.describe(rob.params), **({"steps_refitted": refit} if refit else {}),
+                **({"warnings": warnings} if warnings else {})}
+
+    def undo(self, cell: Cell) -> None:
+        rob = cell.objects.get(self._rid)
+        if rob is None:
+            return
+        rob.params.clear()
+        rob.params.update(copy.deepcopy(self._before))
+        if self._prog is None:
+            cell.programs.pop(self._rid, None)
+        else:
+            cell.programs[self._rid] = copy.deepcopy(self._prog)
+
+    def label(self) -> str:
+        if self.gripper:
+            return "Mount gripper"
+        return "Gripper settings"
+
+
+# --------------------------------------------------------------------------- programs (Phase 2)
+def _robot(cell: Cell, rid: str | None) -> CellObject:
+    if rid is None:
+        robots = cell.robots()
+        if len(robots) == 1:
+            return robots[0]
+        raise CommandError("Which robot? " + (f"Give robot= one of {[r.id for r in robots]}" if robots
+                                              else "Add a robot first"))
+    try:
+        obj = cell.get(rid)
+    except KeyError as e:
+        raise CommandError(str(e)) from None
+    if obj.kind != "robot":
+        raise CommandError(f"'{rid}' is a {obj.kind}, not a robot")
+    return obj
+
+
+def _ref(cell: Cell, ref: str | None) -> str | None:
+    if ref in (None, "", "cell", "world"):
+        return None
+    if ref not in cell.objects:
+        raise CommandError(f"No object '{ref}' to tie the waypoint to. Existing: {sorted(cell.objects)}")
+    return ref
+
+
+class _ProgramCommand(Command):
+    """Program edits snapshot every program, so undo is exact and cheap."""
+    structural: ClassVar[bool] = False
+
+    def _snap(self, cell: Cell) -> None:
+        if getattr(self, "_before", None) is None:
+            self._before = copy.deepcopy(cell.programs)
+
+    def undo(self, cell: Cell) -> None:
+        cell.programs = copy.deepcopy(self._before)
+
+
+def _insert(prog: dict, step: dict, index) -> int:
+    steps = prog["steps"]
+    i = len(steps) if index is None else max(0, min(len(steps), int(index)))
+    steps.insert(i, step)
+    return i
+
+
+@register
+@dataclass
+class AddStep(_ProgramCommand):
+    name: ClassVar[str] = "add_step"
+    summary: ClassVar[str] = ("Add a program step (type move | pick | place | wait) to a robot. Waypoints: pos/rpy "
+                              "of the tool in the frame of object `ref` (bottom-centre of its footprint), or in "
+                              "the cell frame when ref is empty; rpy defaults to pointing straight down. "
+                              "motion: joint (free) or linear (straight). index: where to insert (default: end).")
+    robot: str | None = None
+    type: str = "move"
+    ref: str | None = None
+    pos: list | None = None
+    rpy: list | None = None
+    motion: str = "joint"
+    speed: float = 1.0
+    seconds: float = 1.0
+    title: str = ""
+    index: int | None = None
+    _before: dict | None = None
+    _sid: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        rob = _robot(cell, self.robot)
+        if self.motion not in P.MOTIONS:
+            raise CommandError(f"motion must be one of {P.MOTIONS}")
+        if not 0.05 <= float(self.speed) <= 1.0:
+            raise CommandError("speed is a fraction between 0.05 and 1")
+        if self.type == "wait" and not 0 <= float(self.seconds) <= 600:
+            raise CommandError("seconds must be between 0 and 600")
+        self._snap(cell)
+        self._sid = self._sid or P.new_step_id(cell)
+        try:
+            step = P.make_step(self.type, self._sid, ref=_ref(cell, self.ref),
+                               pos=_vec3(self.pos if self.pos is not None else [0, 0, 0], "pos"),
+                               rpy=_vec3(self.rpy if self.rpy is not None else P.DOWN, "rpy"),
+                               motion=self.motion, speed=self.speed, seconds=self.seconds, title=self.title)
+        except ValueError as e:
+            raise CommandError(str(e)) from None
+        i = _insert(P.program_of(cell, rob.id, create=True), step, self.index)
+        return {"robot": rob.id, "step": self._sid, "index": i}
+
+    def label(self) -> str:
+        return f"Add {self.type} step"
+
+
+@register
+@dataclass
+class AddWaypoint(_ProgramCommand):
+    name: ClassVar[str] = "add_waypoint"
+    summary: ClassVar[str] = ("Teach a waypoint: add a Move step at a tool pose in the CELL frame (pos, rpy; "
+                              "default: where the robot's tool is right now). `ref` ties it to an object so it "
+                              "follows that object when it moves.")
+    robot: str | None = None
+    pos: list | None = None
+    rpy: list | None = None
+    ref: str | None = None
+    motion: str = "joint"
+    title: str = ""
+    index: int | None = None
+    _before: dict | None = None
+    _sid: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import planner
+        from . import program as P
+        rob = _robot(cell, self.robot)
+        if self.motion not in P.MOTIONS:
+            raise CommandError(f"motion must be one of {P.MOTIONS}")
+        T = planner.tcp_world(cell, rob.id)
+        if self.pos is not None or self.rpy is not None:
+            T = P.pose_matrix(_vec3(self.pos, "pos") if self.pos is not None else T[:3, 3],
+                              _vec3(self.rpy, "rpy") if self.rpy is not None else P.DOWN)
+        ref = _ref(cell, self.ref)
+        pos, rpy = P.world_to_ref(cell, ref, T)
+        self._snap(cell)
+        self._sid = self._sid or P.new_step_id(cell)
+        step = P.make_step("move", self._sid, ref=ref, pos=pos, rpy=rpy, motion=self.motion, title=self.title)
+        i = _insert(P.program_of(cell, rob.id, create=True), step, self.index)
+        return {"robot": rob.id, "step": self._sid, "index": i,
+                "world_mm": [round(float(v) * 1000, 1) for v in T[:3, 3]]}
+
+    def label(self) -> str:
+        return "Add waypoint"
+
+
+@register
+@dataclass
+class UpdateStep(_ProgramCommand):
+    name: ClassVar[str] = "update_step"
+    summary: ClassVar[str] = ("Change a step: pos/rpy (in its ref frame), world_pos (cell frame, keeps its ref), "
+                              "ref (re-ties it, keeping the waypoint where it is), motion, speed, seconds, title.")
+    step: str = ""
+    pos: list | None = None
+    rpy: list | None = None
+    world_pos: list | None = None
+    ref: str | None = None
+    motion: str | None = None
+    speed: float | None = None
+    seconds: float | None = None
+    title: str | None = None
+    _before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        try:
+            rid, i, _ = P.find_step(cell, self.step)
+        except KeyError as e:
+            raise CommandError(str(e.args[0])) from None
+        self._snap(cell)
+        # always apply onto the original step so a merged drag is one clean edit
+        orig = next(s for s in self._before[rid]["steps"] if s["id"] == self.step)
+        st = copy.deepcopy(orig)
+        if st["type"] != "wait":
+            if self.ref is not None:
+                new_ref = _ref(cell, self.ref)
+                try:
+                    T = P.step_world(cell, st)
+                except KeyError:
+                    T = P.pose_matrix(st["pos"], st["rpy"])
+                st["ref"] = new_ref
+                st["pos"], st["rpy"] = P.world_to_ref(cell, new_ref, T)
+            if self.pos is not None:
+                st["pos"] = _vec3(self.pos, "pos")
+            if self.rpy is not None:
+                st["rpy"] = _vec3(self.rpy, "rpy")
+            if self.world_pos is not None:
+                try:
+                    T = P.step_world(cell, st)
+                except KeyError as e:
+                    raise CommandError(str(e.args[0])) from None
+                T[:3, 3] = _vec3(self.world_pos, "world_pos")
+                st["pos"], st["rpy"] = P.world_to_ref(cell, st.get("ref"), T)
+            if self.motion is not None:
+                if self.motion not in P.MOTIONS:
+                    raise CommandError(f"motion must be one of {P.MOTIONS}")
+                if st["type"] == "move":
+                    st["motion"] = self.motion
+            if self.speed is not None:
+                if not 0.05 <= float(self.speed) <= 1.0:
+                    raise CommandError("speed is a fraction between 0.05 and 1")
+                st["speed"] = float(self.speed)
+        elif self.seconds is not None:
+            if not 0 <= float(self.seconds) <= 600:
+                raise CommandError("seconds must be between 0 and 600")
+            st["seconds"] = float(self.seconds)
+        if self.title is not None:
+            st["title"] = self.title
+        cell.programs[rid]["steps"][i] = st
+        return {"step": self.step, "robot": rid}
+
+    def merge(self, other: Command) -> bool:
+        if isinstance(other, UpdateStep) and other.step == self.step:
+            for f in ("pos", "rpy", "world_pos", "ref", "motion", "speed", "seconds", "title"):
+                v = getattr(other, f)
+                if v is not None:
+                    setattr(self, f, v)
+            return True
+        return False
+
+    def label(self) -> str:
+        return "Edit step"
+
+
+@register
+@dataclass
+class RemoveStep(_ProgramCommand):
+    name: ClassVar[str] = "remove_step"
+    summary: ClassVar[str] = "Delete a program step"
+    step: str = ""
+    _before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        try:
+            rid, i, _ = P.find_step(cell, self.step)
+        except KeyError as e:
+            raise CommandError(str(e.args[0])) from None
+        self._snap(cell)
+        del cell.programs[rid]["steps"][i]
+        return {"removed": self.step, "robot": rid}
+
+    def label(self) -> str:
+        return "Delete step"
+
+
+@register
+@dataclass
+class MoveStep(_ProgramCommand):
+    name: ClassVar[str] = "move_step"
+    summary: ClassVar[str] = "Reorder: move a step to position `index` (0 = first)"
+    step: str = ""
+    index: int = 0
+    _before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        try:
+            rid, i, st = P.find_step(cell, self.step)
+        except KeyError as e:
+            raise CommandError(str(e.args[0])) from None
+        self._snap(cell)
+        steps = cell.programs[rid]["steps"]
+        steps.pop(i)
+        j = max(0, min(len(steps), int(self.index)))
+        steps.insert(j, st)
+        return {"step": self.step, "index": j}
+
+    def label(self) -> str:
+        return "Reorder steps"
+
+
+@register
+@dataclass
+class ClearProgram(_ProgramCommand):
+    name: ClassVar[str] = "clear_program"
+    summary: ClassVar[str] = "Delete every step of a robot's program"
+    robot: str | None = None
+    _before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        rob = _robot(cell, self.robot)
+        self._snap(cell)
+        P.program_of(cell, rob.id, create=True)["steps"] = []
+        return {"robot": rob.id}
+
+
+@register
+@dataclass
+class SetProgramSettings(_ProgramCommand):
+    name: ClassVar[str] = "set_program_settings"
+    summary: ClassVar[str] = ("Program-wide defaults: speed (fraction of the robot's max, 0.05-1) and approach "
+                              "(m above picks/places used when generating steps)")
+    robot: str | None = None
+    speed: float | None = None
+    approach: float | None = None
+    _before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P
+        rob = _robot(cell, self.robot)
+        if self.speed is not None and not 0.05 <= float(self.speed) <= 1.0:
+            raise CommandError("speed is a fraction between 0.05 and 1")
+        if self.approach is not None and not 0.02 <= float(self.approach) <= 1.0:
+            raise CommandError("approach must be between 0.02 and 1 m")
+        self._snap(cell)
+        prog = P.program_of(cell, rob.id, create=True)
+        if self.speed is not None:
+            prog["speed"] = float(self.speed)
+        if self.approach is not None:
+            prog["approach"] = float(self.approach)
+        return {"robot": rob.id, **P.settings(prog)}
+
+    def merge(self, other: Command) -> bool:
+        if isinstance(other, SetProgramSettings) and other.robot == self.robot:
+            self.speed = other.speed if other.speed is not None else self.speed
+            self.approach = other.approach if other.approach is not None else self.approach
+            return True
+        return False
+
+    def label(self) -> str:
+        return "Program settings"
+
+
+@register
+@dataclass
+class GeneratePickPlace(_ProgramCommand):
+    name: ClassVar[str] = "generate_pick_place"
+    summary: ClassVar[str] = ("3-click pick & place: robot picks `part` and places it on `target` (pallet, table, "
+                              "another part; `pos` = cell-frame point on it, default its centre) or on the floor "
+                              "at `pos`. Adds 6 steps tied to the part and the target: move above, pick, lift, "
+                              "move above target, place, retract. robot defaults to the one that reaches both. "
+                              "half='pick' / 'place' adds only the first / last three (for 'place', `part` is the "
+                              "part being carried).")
+    part: str = ""
+    target: str | None = None
+    pos: list | None = None
+    robot: str | None = None
+    approach: float | None = None
+    place_yaw: float | None = None
+    index: int | None = None
+    half: str | None = None
+    _before: dict | None = None
+    _ids: list | None = None
+    _robot_id: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import planner
+        from . import program as P
+        try:
+            part = cell.get(self.part)
+        except KeyError as e:
+            raise CommandError(str(e)) from None
+        target = _ref(cell, self.target)
+        if self.half not in (None, "pick", "place"):
+            raise CommandError("half must be 'pick' or 'place' (or omitted for both)")
+        xy = None if self.pos is None else [float(v) for v in list(self.pos)[:2]]
+        if self.robot is None and self._robot_id is None:
+            pts = [part.pose.pos, cell.get(target).pose.pos if target else (xy or part.pose.pos)]
+            self._robot_id = planner.nearest_robot(cell, pts)
+            if self._robot_id is None:
+                raise CommandError("Add a robot first")
+        rob = _robot(cell, self.robot or self._robot_id)
+        try:
+            steps = planner.pick_place_steps(cell, rob.id, part.id, target, xy, self.approach, self.place_yaw,
+                                             self.half)
+        except (KeyError, ValueError) as e:
+            raise CommandError(str(e.args[0])) from None
+        self._snap(cell)
+        prog = P.program_of(cell, rob.id, create=True)
+        if self._ids is None:
+            used = P.all_step_ids(cell)
+            self._ids, k = [], 1
+            while len(self._ids) < len(steps):
+                if f"s{k}" not in used:
+                    self._ids.append(f"s{k}")
+                k += 1
+        n = len(prog["steps"])
+        i0 = n if self.index is None else max(0, min(n, int(self.index)))
+        for k, (st, sid) in enumerate(zip(steps, self._ids)):
+            st["id"] = sid
+            prog["steps"].insert(i0 + k, st)
+        return {"robot": rob.id, "steps": list(self._ids), "index": i0,
+                "titles": [s["title"] for s in steps]}
+
+    def label(self) -> str:
+        return {"pick": "Pick", "place": "Place"}.get(self.half or "", "Pick & place")
+
+
+@register
+@dataclass
+class SetRobotPose(Command):
+    name: ClassVar[str] = "set_robot_pose"
+    summary: ClassVar[str] = "Put a robot's arm in a pose: 6 joint angles `q` (radians). It starts its program from here."
+    structural: ClassVar[bool] = False
+    robot_pose: ClassVar[bool] = True
+    robot: str | None = None
+    q: list | None = None
+    _before: list | None = None
+    _rid: str | None = None
+    _had: bool = False
+
+    def do(self, cell: Cell) -> dict:
+        rob = _robot(cell, self.robot or self._rid)
+        try:
+            q = [float(v) for v in self.q]
+        except TypeError:
+            raise CommandError("q must be a list of 6 joint angles (rad)") from None
+        if len(q) != 6:
+            raise CommandError(f"q needs 6 joint angles, got {len(q)}")
+        if self._rid is None:
+            self._rid, self._had = rob.id, "q" in rob.params
+            self._before = copy.deepcopy(rob.params.get("q"))
+        rob.params["q"] = q
+        return {"robot": rob.id, "q": q}
+
+    def undo(self, cell: Cell) -> None:
+        rob = cell.objects.get(self._rid)
+        if rob is None:
+            return
+        if self._had:
+            rob.params["q"] = self._before
+        else:
+            rob.params.pop("q", None)
+
+    def merge(self, other: Command) -> bool:
+        if isinstance(other, SetRobotPose) and (other.robot or other._rid) == self._rid:
+            self.q = other.q
+            return True
+        return False
+
+    def label(self) -> str:
+        return "Move robot"
+
+
+@register
+@dataclass
+class JogTool(SetRobotPose):
+    name: ClassVar[str] = "jog_tool"
+    summary: ClassVar[str] = ("Move a robot's tool to a cell-frame pose (pos; rpy default pointing down) — the "
+                              "same as dragging the tool. Rejected with the reason if it can't reach.")
+    pos: list | None = None
+    rpy: list | None = None
+    _reach: tuple = ("ok", "")
+
+    def do(self, cell: Cell) -> dict:
+        from . import planner
+        from . import program as P
+        rob = _robot(cell, self.robot or self._rid)
+        if self.q is None:
+            T = P.pose_matrix(_vec3(self.pos, "pos"), _vec3(self.rpy, "rpy") if self.rpy is not None else P.DOWN)
+            r = planner.reach_check(cell, rob.id, T)
+            if not r.ok:
+                raise CommandError(r.reason)
+            self.q = [float(v) for v in r.q]
+            self._reach = (r.level, r.reason)
+        self.robot = rob.id
+        out = super().do(cell)
+        level, reason = self._reach
+        return {**out, "reach": level, **({"note": reason} if level != "ok" else {})}
+
+    def label(self) -> str:
+        return "Move tool"
 
 
 def build_command(name: str, args: dict | None = None) -> Command:

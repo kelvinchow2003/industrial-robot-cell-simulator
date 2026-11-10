@@ -9,15 +9,21 @@ Methods (all params/results are JSON):
     ping, list_commands, list_library, execute{command, args}, undo, redo, get_cell,
     get_state, sim{action: play|pause|reset|step, seconds}, render_view{width,
     height, azimuth, elevation, distance, lookat}, save_cell{path},
-    load_cell{path}, export_mjcf{path}
+    load_cell{path}, export_mjcf{path}, get_program{robot}, check_reach{robot, pos, rpy},
+    run_program{seconds}, get_report, export_urscript{robot, path}
 """
 from __future__ import annotations
 
 import base64
 from typing import Any, Callable
 
+import numpy as np
+
 from ..session import Session
+from ..sim import planner
+from ..sim import program as P
 from ..sim.commands import CommandError, command_catalog
+from ..sim.runner import ProgramRunner
 
 #: (width, height, camera dict) -> PNG bytes
 RenderFn = Callable[[int, int, dict], bytes]
@@ -27,11 +33,24 @@ class ApiError(Exception):
     pass
 
 
+def _gripper_row(g) -> dict:
+    row = {"gripper": g.key, "title": g.title, "type": g.type, "about": g.subtitle, "mass_kg": g.mass,
+           "tcp_mm": round(g.length * 1000, 1), "rated_part_kg": g.max_part_kg}
+    if g.type == "vacuum":
+        row["pad_mm"] = [round(v * 1000) for v in g.pad]
+    else:
+        row["stroke_mm"] = round(g.stroke * 1000)
+    if g.accepts:
+        row["only_for"] = list(g.accepts)
+    return row
+
+
 class Dispatcher:
     def __init__(self, session: Session, render_fn: RenderFn, frontend: str):
         self.session = session
         self.render_fn = render_fn
         self.frontend = frontend
+        self.on_library_changed = None      # the app refreshes its library panel
 
     def handle(self, method: str, params: dict | None) -> Any:
         fn = getattr(self, f"m_{method}", None)
@@ -53,11 +72,42 @@ class Dispatcher:
         return self.session.stack.run(command, args or {})
 
     def m_list_library(self) -> dict:
-        from ..sim.library import ITEMS, ROBOTS
+        from ..sim.grippers import GRIPPERS
+        from ..sim.library import ITEMS, ROBOTS, load_parts
+        from ..sim.parts import MATERIALS
+        load_parts()
         return {"items": [{"item": i.key, "title": i.title, "category": i.category, "kind": i.kind,
-                           "about": i.subtitle} for i in ITEMS],
+                           "about": i.subtitle} for i in ITEMS if i.kind != "gripper"],
                 "robots": [{"model": m, "payload_kg": e.payload_kg, "reach_mm": round(e.reach_m * 1000)}
-                           for m, e in ROBOTS.items()]}
+                           for m, e in ROBOTS.items()],
+                "grippers": [_gripper_row(g) for g in GRIPPERS.values()],
+                "materials": list(MATERIALS)}
+
+    def m_import_gripper(self, path: str, type: str = "vacuum", mass: float | None = None,
+                         tcp: list | None = None, units: str = "auto", axis: str = "z", name: str | None = None,
+                         stroke: float | None = None, max_part_kg: float | None = None) -> dict:
+        """Import a gripper from CAD into the gripper library (no change to the cell)."""
+        from ..sim import grippers
+        e = grippers.import_gripper(path, type, mass, tcp, units, axis, name, stroke, max_part_kg)
+        if self.on_library_changed:
+            self.on_library_changed()
+        return {"gripper": "custom_" + e["key"], "name": e["name"], "type": e["type"], "units": e["units"],
+                "size_mm": [round(v * 1000, 1) for v in e["size"]], "mass_kg": e["mass"],
+                "tcp_mm": [round(v * 1000, 1) for v in e["tcp"]]}
+
+    def m_import_part(self, path: str, mass: float | None = None, material: str = "steel", units: str = "auto",
+                      up: str = "z", name: str | None = None, grasp: list | None = None,
+                      collision: str = "auto") -> dict:
+        """Import a CAD file into the part library (no change to the cell)."""
+        from ..sim import cad_import
+        e = cad_import.import_part(path, mass, material, units, up, name, grasp, collision)
+        if self.on_library_changed:
+            self.on_library_changed()
+        return {"item": f"part_{e['key']}", "name": e["name"], "units": e["units"],
+                "size_mm": [round(v * 1000, 1) for v in e["size"]], "mass_kg": e["mass"],
+                "material": e["material"], "volume_cm3": round(e["volume"] * 1e6, 1),
+                "collision": e["collision_note"], "grasp_mm": [round(v * 1000, 1) for v in e["grasp"]],
+                **({"note": e["note"]} if e.get("note") else {})}
 
     def m_undo(self) -> dict:
         return {"undone": self.session.stack.undo()}
@@ -76,18 +126,83 @@ class Dispatcher:
     def m_sim(self, action: str, seconds: float = 1.0) -> dict:
         s = self.session
         if action == "play":
-            s.playing = True
+            s.play()
         elif action == "pause":
-            s.playing = False
+            s.pause()
         elif action == "reset":
             s.reset()
         elif action == "step":
             if not 0 < seconds <= 120:
                 raise ApiError("seconds must be in (0, 120]")
-            s.engine.step(seconds)
+            if s.runner is None:
+                s.runner = ProgramRunner(s.engine, s.plans())
+            s.engine.step(seconds, control=s.runner)
+        elif action == "next_step":
+            s.step_to_next()
+        elif action == "seek":
+            s.seek(float(seconds))
         else:
-            raise ApiError("action must be play, pause, reset or step")
-        return {"sim_time_s": round(s.engine.time, 3), "playing": s.playing}
+            raise ApiError("action must be play, pause, reset, step, next_step or seek")
+        return {"sim_time_s": round(s.engine.time, 3), "program_time_s": round(s.run_time, 3),
+                "playing": s.playing}
+
+    # ---- programs -----------------------------------------------------------
+    def m_get_program(self, robot: str | None = None) -> dict:
+        s = self.session
+        robots = [robot] if robot else [r.id for r in s.cell.robots()]
+        out = []
+        for rid in robots:
+            obj = s.cell.get(rid)
+            plan = s.plan(rid)
+            steps = P.describe_program(s.cell, rid)
+            for d, sp in zip(steps, plan.steps if plan else []):
+                d["status"] = sp.level
+                if sp.reason:
+                    d["problem"] = sp.reason
+                d["t_s"] = [round(sp.t0, 2), round(sp.t1, 2)]
+            tcp = planner.tcp_world(s.cell, rid)
+            out.append({"robot": rid, "model": obj.params["model"], **P.settings(P.program_of(s.cell, rid)),
+                        "tool_mm": [round(float(v) * 1000, 1) for v in tcp[:3, 3]],
+                        "cycle_time_s": round(plan.duration, 2) if plan else 0.0, "steps": steps})
+        return {"programs": out}
+
+    def m_get_gripper(self, robot: str | None = None) -> dict:
+        from ..sim import grippers
+        from ..sim.commands import _robot
+        rob = _robot(self.session.cell, robot)
+        return {"robot": rob.id, **grippers.describe(rob.params)}
+
+    def m_check_reach(self, robot: str | None, pos: list, rpy: list | None = None) -> dict:
+        from ..sim.commands import _robot
+        rid = _robot(self.session.cell, robot).id
+        r = planner.reach_check(self.session.cell, rid, P.pose_matrix(pos, rpy if rpy is not None else P.DOWN))
+        return {"robot": rid, "reach": r.level, "reason": r.reason,
+                **({"joints_deg": [round(float(np.degrees(v)), 2) for v in r.q]} if r.q is not None else {})}
+
+    def m_run_program(self, seconds: float | None = None) -> dict:
+        s = self.session
+        if seconds is None:
+            return s.run_headless()
+        if not 0 < seconds <= 600:
+            raise ApiError("seconds must be in (0, 600]")
+        s.start_run()
+        s.engine.step(seconds, control=s.runner)
+        s.playing = False
+        return s.report()
+
+    def m_get_report(self) -> dict:
+        return self.session.report()
+
+    def m_export_urscript(self, robot: str | None = None, path: str | None = None) -> dict:
+        from ..sim.commands import _robot
+        rid = _robot(self.session.cell, robot).id
+        text = planner.to_urscript(self.session.cell, rid, self.session.plan(rid))
+        if path:
+            if not path.lower().endswith(".script"):
+                path += ".script"
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        return {"robot": rid, "script": text, **({"written": path} if path else {})}
 
     def m_render_view(self, width: int = 960, height: int = 600, **camera) -> dict:
         width, height = max(64, min(int(width), 2560)), max(64, min(int(height), 1600))

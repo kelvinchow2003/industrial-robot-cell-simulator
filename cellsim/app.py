@@ -10,9 +10,12 @@ the 3D scene in the middle (always big, with floating view tools / HUD /
 hints), the Inspector on the right.
 
 * **Build**    library + Inspector, everything drag & drop.
-* **Program**  arrives in Phase 2 (the panel says so); the scene is read-only.
-* **Run**      panels hidden, play / reset / speed, editing locked.
-* **Present**  full screen, big title + clock, slow camera orbit. Esc leaves.
+* **Program**  blocks on the left, the program strip at the bottom, the step /
+               robot Inspector on the right; drag the tool, click a part then
+               where it goes (``ui/program_view.py``).
+* **Run**      play / pause / next step / speed / loop, a timeline you can
+               scrub, cycle time and throughput; editing is locked.
+* **Present**  full screen, big title, cycle time, slow camera orbit, looping.
 """
 from __future__ import annotations
 
@@ -25,7 +28,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QKeySequence, QShortcut, QSurfaceFormat
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
 from .api.dispatch import Dispatcher
@@ -35,6 +38,11 @@ from .sim.cell import Cell
 from .sim.commands import CommandError
 from .ui.inspector import Inspector
 from .ui.library_panel import LibraryPanel
+from .ui.program_inspector import ProgramInspector
+from .ui.program_panel import ProgramPanel
+from .ui.program_strip import ProgramStrip
+from .ui.program_view import ProgramState, ProgramView
+from .ui.run_bar import RunBar
 from .ui.theme import STYLE
 from .ui.viewport import MujocoViewport, default_format
 
@@ -50,7 +58,8 @@ def demo_cell() -> Cell:
     for x, y in [(-0.3, -0.2), (0.15, -0.2), (-0.3, 0.15)]:
         s.run("add_object", {"item": "carton", "on": pal, "pos": [x, -0.95 + y, 0]})
     table = s.run("add_object", {"item": "table", "pos": [1.05, 0, 0], "rpy": [0, 0, 1.5708]})["id"]
-    s.run("add_object", {"item": "carton", "on": table})
+    box = s.run("add_object", {"item": "carton", "on": table})["id"]
+    s.run("generate_pick_place", {"part": box, "target": pal, "pos": [0.15, -0.8, 0]})
     s._undo.clear()
     return s.cell
 
@@ -110,23 +119,45 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_topbar())
         body = QHBoxLayout()
         body.setSpacing(0)
+        self.pstate = ProgramState(session)
         self.library = LibraryPanel()
         self.library.add_requested.connect(self._add_from_library)
-        self.program_panel = self._build_program_placeholder()
+        self.library.import_requested.connect(self.import_cad)
+        self.program_panel = ProgramPanel(session, self.pstate)
         self.viewport = MujocoViewport(session)
+        self.program_view = ProgramView(self.viewport, self.pstate)
+        self.viewport.program = self.program_view
         self.inspector = Inspector(session)
+        self.program_inspector = ProgramInspector(session, self.pstate)
         body.addWidget(self.library)
         body.addWidget(self.program_panel)
         body.addWidget(self.viewport, 1)
         body.addWidget(self.inspector)
+        body.addWidget(self.program_inspector)
         root.addLayout(body, 1)
+        self.strip = ProgramStrip(session, self.pstate)
+        self.runbar = RunBar(session)
+        root.addWidget(self.strip)
+        root.addWidget(self.runbar)
         self._build_overlays()
+
+        self.program_panel.pick_place.connect(lambda: self.program_view.start_flow("pickplace"))
+        self.program_panel.block_requested.connect(self._on_block)
+        self.strip.block_requested.connect(self._on_block)
+        self.runbar.play_toggled.connect(self._toggle_play)
+        self.viewport.cad_dropped.connect(self.import_cad)
+        for w in (self.program_panel, self.strip, self.program_inspector):
+            w.status.connect(self._hint)
+        self.program_inspector.add_waypoint_requested.connect(self.program_view.add_waypoint)
+        self.pstate.changed.connect(self.viewport.update)
 
         self.viewport.selection_changed.connect(self.inspector.show_object)
         self.viewport.status.connect(self._hint)
         self.viewport.fps_updated.connect(self._on_fps)
         self.inspector.status.connect(self._hint)
         self.inspector.selection_request.connect(self.viewport.set_selected)
+        self.inspector.gripper_import_requested.connect(self.import_gripper)
+        self.viewport.gripper_mounted.connect(self.inspector.show_object)
         session.on_changed(self._on_session_changed)
 
         self._t_last = time.perf_counter()
@@ -138,7 +169,7 @@ class MainWindow(QMainWindow):
         for seq, fn in [(QKeySequence.StandardKey.Undo, self._undo), (QKeySequence.StandardKey.Redo, self._redo),
                         ("Ctrl+Y", self._redo), (QKeySequence.StandardKey.Save, self.save),
                         (QKeySequence.StandardKey.SaveAs, self.save_as), (QKeySequence.StandardKey.Open, self.open),
-                        (QKeySequence.StandardKey.New, self.new), (Qt.Key.Key_Space, self._toggle_play),
+                        (QKeySequence.StandardKey.New, self.new), (Qt.Key.Key_Space, self._space),
                         (Qt.Key.Key_F5, lambda: self.set_mode("Present")), (Qt.Key.Key_Escape, self._escape)]:
             QShortcut(QKeySequence(seq), self, activated=fn)
         self.set_mode("Build")
@@ -167,7 +198,7 @@ class MainWindow(QMainWindow):
         self.mode_buttons: dict[str, QPushButton] = {}
         for m in MODES:
             b = _btn(m, "mode", {"Build": "Place robots, stands, pallets and parts",
-                                 "Program": "Teach the robot (Phase 2)",
+                                 "Program": "Teach the robot: drag the tool, or click a part then where it goes",
                                  "Run": "Play the cell; editing is locked",
                                  "Present": "Full-screen demo view (F5, Esc to leave)"}[m])
             b.setCheckable(True)
@@ -200,27 +231,9 @@ class MainWindow(QMainWindow):
         self.claude_btn.setProperty("on", False)
         row.addWidget(self.claude_btn)
         row.addSpacing(4)
-        self.play_btn = _btn("▶  Play", "primary", "Play / pause physics (Space)", self._toggle_play, 96)
+        self.play_btn = _btn("▶  Play", "primary", "Run the program with physics (Space)", self._toggle_play, 96)
         row.addWidget(self.play_btn)
         return bar
-
-    def _build_program_placeholder(self) -> QFrame:
-        f = QFrame(objectName="panelLeft")
-        f.setFixedWidth(292)
-        col = QVBoxLayout(f)
-        col.setContentsMargins(16, 16, 16, 16)
-        col.addWidget(QLabel("Program", objectName="h1"))
-        card = QFrame(objectName="tip")
-        c = QVBoxLayout(card)
-        lbl = QLabel("<b>Coming in Phase 2</b><br><br>Grab the robot's tool and drag it, "
-                     "with a green / amber / red ghost showing reach.<br><br>"
-                     "<b>Pick &amp; place in 3 clicks</b>: click a part, click where it goes, done.<br><br>"
-                     "Program blocks and a strip of step cards you can drag to reorder.")
-        lbl.setWordWrap(True)
-        c.addWidget(lbl)
-        col.addWidget(card)
-        col.addStretch(1)
-        return f
 
     # ------------------------------------------------------------------ overlays on the 3D view
     def _build_overlays(self) -> None:
@@ -256,22 +269,6 @@ class MainWindow(QMainWindow):
                      objectName="subtle", alignment=Qt.AlignmentFlag.AlignCenter)
         el.addWidget(sub)
 
-        self.runbar = QFrame(vp, objectName="float")
-        rb = QHBoxLayout(self.runbar)
-        rb.setContentsMargins(8, 6, 8, 6)
-        self.run_play = _btn("▶  Play", "primary", "Space", self._toggle_play, 96)
-        rb.addWidget(self.run_play)
-        rb.addWidget(_btn("⟲  Reset", "icon", "Back to the start", self._reset))
-        self.speed = QComboBox()
-        for s in (0.25, 0.5, 1.0, 2.0):
-            self.speed.addItem(f"{s:g}×", s)
-        self.speed.setCurrentIndex(2)
-        self.speed.currentIndexChanged.connect(lambda i: setattr(self.session, "speed", self.speed.itemData(i)))
-        rb.addWidget(self.speed)
-        self.run_time = QLabel("0.00 s", objectName="hud")
-        self.run_time.setMinimumWidth(80)
-        rb.addWidget(self.run_time)
-
         self.present = QFrame(vp, objectName="present")
         pl = QVBoxLayout(self.present)
         pl.setContentsMargins(22, 16, 22, 16)
@@ -284,13 +281,12 @@ class MainWindow(QMainWindow):
 
     def _place_overlays(self) -> None:
         vp = self.viewport
-        for w in (self.view_tools, self.hud, self.hint, self.empty, self.runbar, self.present, self.present_esc):
+        for w in (self.view_tools, self.hud, self.hint, self.empty, self.present, self.present_esc):
             w.adjustSize()
         self.view_tools.move(vp.width() - self.view_tools.width() - 14, 14)
         self.hud.move(14, 14)
         self.hint.move(14, vp.height() - self.hint.height() - 14)
         self.empty.move((vp.width() - self.empty.width()) // 2, int(vp.height() * 0.38))
-        self.runbar.move((vp.width() - self.runbar.width()) // 2, vp.height() - self.runbar.height() - 18)
         self.present.move(28, 28)
         self.present_esc.move(vp.width() - self.present_esc.width() - 24, vp.height() - 34)
 
@@ -300,35 +296,48 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ modes
     def set_mode(self, mode: str) -> None:
-        if mode == "Present" and self.mode != "Present":
-            self._mode_before_present = self.mode
+        prev = self.mode
+        if mode == "Present" and prev != "Present":
+            self._mode_before_present = prev
         self.mode = mode
         self.mode_buttons.get(mode, self.mode_buttons["Build"]).setChecked(True)
         build, program, run, present = (mode == m for m in MODES)
+        if (build or program) and prev in ("Run", "Present"):
+            self.session.pause()            # editing starts from t = 0 again
+            self.session.reset()
+        self.session.loop = present or self.runbar.loop.isChecked()
         self.library.setVisible(build)
         self.program_panel.setVisible(program)
-        self.inspector.setVisible(build or program)
+        self.inspector.setVisible(build)
+        self.program_inspector.setVisible(program)
+        self.strip.setVisible(program)
+        self.runbar.setVisible(run)
         self.centralWidget().layout().itemAt(0).widget().setVisible(not present)
         self.viewport.editable = build
+        self.program_view.set_active(program)
         if not build:
             self.viewport.cancel_drop()
+        if program and self.viewport.selected:
+            obj = self.session.cell.objects.get(self.viewport.selected)
+            if obj is not None and obj.kind == "robot":
+                self.pstate.set_robot(obj.id)
         self.view_tools.setVisible(not present)
-        self.hud.setVisible(build or program)
+        self.hud.setVisible(not present)
         self.hint.setVisible(build or program)
-        self.runbar.setVisible(run)
         self.present.setVisible(present)
         self.present_esc.setVisible(present)
         if present:
             self.viewport.set_selected(None)
             self.present_title.setText(self.session.cell.name)
             self.showFullScreen()
-            if not self.session.playing:
-                self._toggle_play()
+            self.session.start_run()
         elif self.isFullScreen():
             self.showNormal()
+        self._sync_play()
         self._hint({"Build": "Drag from the library into the scene  ·  drag objects to move  ·  "
                              "R rotate  ·  Ctrl+D duplicate  ·  Delete  ·  Ctrl+Z undo",
-                    "Program": "Programming arrives in Phase 2 — the scene is read-only here",
+                    "Program": "Click a part, then where it should go  ·  or grab the blue handle on the tool "
+                               "and drag  ·  Space adds a waypoint  ·  ▶ Play runs it",
                     "Run": "", "Present": ""}[mode])
         self._update_empty()
         QTimer.singleShot(0, self._place_overlays)
@@ -337,6 +346,11 @@ class MainWindow(QMainWindow):
     def _escape(self) -> None:
         if self.mode == "Present":
             self.set_mode(self._mode_before_present)
+        elif self.mode == "Program" and (self.program_view.flow or self.program_view.drag):
+            self.program_view.cancel()
+            self._hint("Cancelled")
+        elif self.mode == "Program" and self.pstate.step:
+            self.pstate.set_step(None)
         elif self.viewport.selected:
             self.viewport.set_selected(None)
 
@@ -348,14 +362,46 @@ class MainWindow(QMainWindow):
         self.hint.move(14, self.viewport.height() - self.hint.height() - 14)
 
     def _toggle_play(self) -> None:
-        self.session.playing = not self.session.playing
-        txt = "⏸  Pause" if self.session.playing else "▶  Play"
-        self.play_btn.setText(txt)
-        self.run_play.setText(txt)
+        """Play runs the program with physics — in Run mode (switching to it if needed)."""
+        if self.mode in ("Build", "Program"):
+            self.set_mode("Run")
+            self.session.start_run()
+        elif self.session.playing:
+            self.session.pause()
+        else:
+            self.session.play()
+        self._sync_play()
 
-    def _reset(self) -> None:
-        self.session.reset()
-        self.viewport.update()
+    def _sync_play(self) -> None:
+        self.play_btn.setText("⏸  Pause" if self.session.playing else "▶  Play")
+        self.runbar.refresh()
+
+    def _space(self) -> None:
+        if self.mode == "Program":
+            self.program_view.add_waypoint()
+        else:
+            self._toggle_play()
+
+    def _on_block(self, kind: str, index: int) -> None:
+        """A block was dropped on the strip (or clicked in the panel)."""
+        if index < 0:
+            index = self.pstate.insert_index()
+        rid = self.pstate.robot
+        if rid is None:
+            self._hint("Add a robot in Build mode first")
+            return
+        if kind == "move":
+            self.program_view.add_waypoint(index)
+        elif kind in ("pick", "place"):
+            self.program_view.start_flow(kind, index)
+        elif kind == "wait":
+            try:
+                res = self.session.stack.run("add_step", {"robot": rid, "type": "wait", "seconds": 1.0,
+                                                          "index": index})
+                self.pstate.set_step(res["step"])
+                self._hint("Added a 1 s wait  ·  change the time in the Inspector")
+            except CommandError as e:
+                self._hint(str(e))
 
     def _undo(self) -> None:
         label = self.session.stack.undo()
@@ -371,12 +417,69 @@ class MainWindow(QMainWindow):
             self.session.stack.run("rename_cell", {"name": name})
         self.cell_name.clearFocus()
 
+    def import_cad(self, path: str | None = None, x: float | None = None, y: float | None = None) -> str | None:
+        """CAD import dialog; the new part becomes a library tile and, when the file
+        was dropped on the scene, is placed where it was dropped. Returns the item key."""
+        from .ui.import_dialog import FILE_FILTER, ImportDialog
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Import a CAD part", self._default_dir(), FILE_FILTER)
+            if not path:
+                return None
+        dlg = ImportDialog(path, self)
+        if dlg.exec() != ImportDialog.DialogCode.Accepted or dlg.entry is None:
+            return None
+        key = f"part_{dlg.entry['key']}"
+        self.library.reload()
+        if x is not None and self.viewport.preview_drop(key, x, y) is not None:
+            self.viewport.commit_drop()
+        else:
+            self._add_from_library(key)
+        self._hint(f"Imported {dlg.entry['name']} ({dlg.entry['mass']:g} kg, collision: "
+                   f"{dlg.entry['collision_note'].split(' (')[0]}) — it's in the library too")
+        return key
+
+    def import_gripper(self, robot: str | None = None, path: str | None = None) -> str | None:
+        """Custom gripper wizard; the gripper becomes a library tile and is mounted on
+        ``robot`` (the one whose Inspector opened it). Returns the gripper key."""
+        from .ui.gripper_dialog import FILE_FILTER, GripperDialog
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Custom gripper from CAD", self._default_dir(), FILE_FILTER)
+            if not path:
+                return None
+        dlg = GripperDialog(path, self)
+        if dlg.exec() != GripperDialog.DialogCode.Accepted or dlg.entry is None:
+            return None
+        key = "custom_" + dlg.entry["key"]
+        self.library.reload()
+        if robot and robot in self.session.cell.objects:
+            self.session.stack.run("mount_gripper", {"robot": robot, "gripper": key})
+            self.inspector.show_object(robot)
+        self._hint(f"{dlg.entry['name']} ({dlg.entry['mass']:g} kg, TCP {dlg.entry['tcp'][2] * 1000:.0f} mm) "
+                   "is in the library — drag it onto any robot")
+        return key
+
     def _add_from_library(self, key: str) -> None:
         """Double-click on a tile: put it somewhere sensible without dragging."""
         from .sim import snapping
         from .sim.library import ITEMS_BY_KEY
         cell, item = self.session.cell, ITEMS_BY_KEY[key]
         sel = cell.objects.get(self.viewport.selected or "")
+        if item.kind == "gripper":       # onto the selected robot, or the only one
+            robots = cell.robots()
+            rid = sel.id if sel is not None and sel.kind == "robot" else robots[0].id if len(robots) == 1 else None
+            if rid is None:
+                self._hint("Select a robot first (or drag the gripper onto it)" if robots else "Add a robot first")
+                return
+            try:
+                res = self.session.stack.run("mount_gripper", {"robot": rid, "gripper": item.params["gripper"]})
+            except CommandError as e:
+                self._hint(str(e))
+                return
+            self.viewport.set_selected(rid)
+            self.inspector.show_object(rid)
+            self._hint(f"Mounted {res['title']} on {cell.get(rid).name}  ·  Ctrl+Z to undo"
+                       + ("  ·  ⚠ " + "; ".join(res["warnings"]) if res.get("warnings") else ""))
+            return
         args: dict = {"item": key}
         if sel is not None and sel.kind in snapping.SUPPORT_KINDS and (item.kind != "robot" or sel.kind == "pedestal"):
             args["on"] = sel.id
@@ -467,6 +570,7 @@ class MainWindow(QMainWindow):
         if self.api:
             return
         dispatcher = Dispatcher(self.session, lambda w, h, cam: self.viewport.render_png(w, h, cam), "desktop")
+        dispatcher.on_library_changed = self.library.reload
         self.api = ApiServer(lambda m, p: self._invoker.call(lambda: dispatcher.handle(m, p)))
         self.api.start()
         self.claude_btn.setText("● Claude connected")
@@ -485,6 +589,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ refresh
     def _on_session_changed(self) -> None:
+        self.pstate.validate()
+        if self.mode == "Run" and not self.session.playing:
+            self.runbar.refresh()
+        self.play_btn.setText("⏸  Pause" if self.session.playing else "▶  Play")
         self.dirty = True
         self._update_title()
         self._update_empty()
@@ -508,28 +616,50 @@ class MainWindow(QMainWindow):
     def _tick(self) -> None:
         now = time.perf_counter()
         dt, self._t_last = now - self._t_last, now
-        self.session.tick(dt)
-        eng = self.session.engine
-        t = f"{eng.time:.2f} s"
-        self.hud_lbl.setText(f"t {t}   ·   {self.last_fps:.0f} fps")
-        self.run_time.setText(t)
+        s = self.session
+        was_playing = s.playing
+        s.tick(dt)
+        if was_playing != s.playing:
+            self._sync_play()
+        if self.mode == "Build":
+            self.hud_lbl.setText(f"{len(s.cell.objects)} objects   ·   {self.last_fps:.0f} fps")
+        elif self.mode == "Program":
+            n = len(self.pstate.steps())
+            self.hud_lbl.setText(f"{n} step{'s' * (n != 1)}   ·   cycle {s.cycle_time:.1f} s" if n else
+                                 "No steps yet")
+        elif self.mode == "Run":
+            self.hud_lbl.setText(f"t {s.run_time:.2f} s   ·   cycle {s.cycle_time:.1f} s   ·   "
+                                 f"{self.last_fps:.0f} fps")
+            if s.playing or was_playing:
+                self.runbar.refresh()
         if self.mode == "Present":
             self.viewport.cam.azimuth += 5.0 * dt          # slow showroom orbit
-            n = len(self.session.cell.robots())
-            self.present_sub.setText(f"{n} robot{'s' * (n != 1)}   ·   simulated {t}")
+            self.present.adjustSize()
+            places = sum(1 for p in s.cell.programs.values() for st in p.get("steps", []) if st["type"] == "place")
+            cyc = s.cycle_time
+            n = len(s.cell.robots())
+            sub = f"{n} robot{'s' * (n != 1)}"
+            if cyc:
+                sub += f"   ·   cycle {cyc:.1f} s"
+                if places:
+                    sub += f"   ·   {3600 * places / cyc:.0f} places / hour"
+            self.present_sub.setText(sub)
+        self.hud.adjustSize()
         self.viewport.update()
 
 
 # ---------------------------------------------------------------------- self-test
 def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
-    """Scripted Phase 1 acceptance run: build a cell by drag & drop on screen."""
+    """Scripted acceptance run with real mouse events: build a cell by drag & drop
+    (Phase 1), then program it — 3-click pick & place, drag the tool with the
+    ghost, add a waypoint — and run it with physics (Phase 2)."""
     out.mkdir(parents=True, exist_ok=True)
     s, vp = win.session, win.viewport
     stats: dict = {}
     fps: list[float] = []
     vp.fps_updated.connect(fps.append)
 
-    def mouse(kind, x, y):
+    def mouse(kind, x, y, held=True):
         from PySide6.QtCore import QEvent, QPointF
         from PySide6.QtGui import QMouseEvent
         t = {"press": QEvent.Type.MouseButtonPress, "move": QEvent.Type.MouseMove,
@@ -537,8 +667,13 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
         b = Qt.MouseButton.LeftButton
         ev = QMouseEvent(t, QPointF(x, y), vp.mapToGlobal(QPointF(x, y)),
                          Qt.MouseButton.NoButton if kind == "move" else b,
-                         Qt.MouseButton.NoButton if kind == "release" else b, Qt.KeyboardModifier.NoModifier)
+                         Qt.MouseButton.NoButton if kind == "release" or not held else b,
+                         Qt.KeyboardModifier.NoModifier)
         QApplication.sendEvent(vp, ev)
+
+    def click(x, y):
+        mouse("press", x, y)
+        mouse("release", x, y)
 
     def shot(name):
         QApplication.processEvents()      # let queued widget shows/layouts happen first
@@ -620,22 +755,264 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
         vp.repaint()
         shot("05_inspector_ur20.png")
 
-    def step_modes():
+    def step_program():
+        """3-click pick & place with the mouse: carton on a table -> on top of a pallet carton."""
+        ids = stats["ids"]
+        tab = s.stack.run("add_object", {"item": "table", "pos": [1.25, -0.1, 0]})["id"]
+        box = s.stack.run("add_object", {"item": "carton", "on": tab})["id"]
+        under = next(o.id for o in s.cell.objects.values() if o.kind == "box" and o.id != box
+                     and abs(o.pose.pos[2] - 0.144) < 1e-6)
         win.set_mode("Program")
+        vp.cam.lookat[:] = [0.6, -0.4, 0.5]
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 4.6, 140, -32
         vp.repaint()
-        shot("06_program.png")
-        win.set_mode("Run")
-        if not s.playing:
-            win._toggle_play()
+        shot("06_program_empty.png")
+        t0 = time.perf_counter()
+        b = s.cell.get(box)
+        click(*vp.world_to_widget([b.pose.pos[0], b.pose.pos[1], 1.0]))           # click 1: the part
+        u = s.cell.get(under)
+        tx, ty = vp.world_to_widget([u.pose.pos[0], u.pose.pos[1], 0.394])
+        mouse("move", tx + 30, ty + 10, held=False)                                  # hover: preview
+        mouse("move", tx, ty, held=False)
+        vp.repaint()
+        shot("07_pick_place_preview.png")
+        click(tx, ty)                                                               # click 2: where it goes
+        prog = s.cell.programs.get(ids["robot"], {}).get("steps", [])
+        plan = s.plan(ids["robot"])
+        stats["pick_place_3_clicks"] = {
+            "seconds_scripted": round(time.perf_counter() - t0, 3), "steps": [st["title"] for st in prog],
+            "tied_to": [st.get("ref") for st in prog], "status": [sp.level for sp in plan.steps],
+            "problems": [sp.reason for sp in plan.steps if sp.reason], "cycle_s": round(plan.duration, 2)}
+        stats["ids"].update(table=tab, part=box, under=under)
+        vp.repaint()
+        shot("08_program_cards.png")
+
+    import numpy as np
+
+    def step_tool_drag():
+        rid = stats["ids"]["robot"]
+        q0 = list(planner_start(rid))
+        p, _ = s.engine.tcp_pose(rid)
+        x, y = vp.world_to_widget(p)
+        mouse("press", x, y)
+        for k in range(1, 13):
+            mouse("move", x + 7 * k, y + 3 * k)
+        vp.repaint()
+        ghost = win.program_view.ghost
+        shot("09_tool_drag_ghost.png")
+        mouse("release", x + 84, y + 36)
+        q1 = list(planner_start(rid))
+        p1, _ = s.engine.tcp_pose(rid)
+        stats["tool_drag"] = {"ghost_level": ghost and ghost["level"], "ghost_reason": ghost and ghost["reason"],
+                              "robot_moved": q0 != q1, "tcp_from_mm": [round(v * 1000) for v in p],
+                              "tcp_to_mm": [round(v * 1000) for v in p1],
+                              "kept_height": abs(p1[2] - p[2]) < 0.002}
+        n0 = len(win.pstate.steps())
+        win.pstate.set_step(None)
+        win._space()                                     # Space = add waypoint here
+        stats["tool_drag"]["waypoint_added"] = len(win.pstate.steps()) == n0 + 1
+        # a too-far drag stays red and changes nothing
+        p, _ = s.engine.tcp_pose(rid)
+        x, y = vp.world_to_widget(p)
+        mouse("press", x, y)
+        for k in range(1, 30):
+            mouse("move", x - 40 * k, y - 4 * k)
+        far = win.program_view.ghost
+        vp.repaint()
+        shot("10_tool_drag_red.png")
+        mouse("release", x - 1160, y - 116)
+        stats["tool_drag"]["far_ghost"] = far and [far["level"], far["reason"]]
+        stats["tool_drag"]["far_left_robot_alone"] = list(planner_start(rid)) == q1
+        # drag the 'Lift' waypoint marker sideways: it moves, stays tied to what it is over; undo restores
+        from .sim import program as P
+        lift = win.pstate.steps()[2]
+        w0 = P.step_world(s.cell, lift)[:3, 3].copy()
+        x, y = vp.world_to_widget(w0)
+        mouse("press", x, y)
+        for k in range(1, 9):
+            mouse("move", x + 5 * k, y)
+        mouse("release", x + 40, y)
+        moved = P.find_step(s.cell, lift["id"])[2]
+        w1 = P.step_world(s.cell, moved)[:3, 3]
+        stats["marker_drag"] = {"selected": win.pstate.step == lift["id"],
+                                "moved_mm": [round(float(v) * 1000) for v in w1 - w0],
+                                "same_height": abs(w1[2] - w0[2]) < 1e-6, "tied_to": moved.get("ref")}
+        s.stack.undo()
+        stats["marker_drag"]["undo_restores"] = bool(
+            np.allclose(P.step_world(s.cell, P.find_step(s.cell, lift["id"])[2])[:3, 3], w0))
+        # blocks onto the strip, then reorder a card (what the drag & drop handlers call)
+        win._on_block("wait", 2)
+        wait = win.pstate.steps()[2]
+        win.strip._move(wait["id"], 0)
+        stats["blocks"] = {"wait_inserted_at_2": wait["type"] == "wait",
+                           "reordered_to_0": win.pstate.steps()[0]["id"] == wait["id"]}
+        s.stack.undo()
+        s.stack.undo()
+        stats["blocks"]["undone"] = all(st["type"] != "wait" for st in win.pstate.steps())
+        # select the 'Place' card to show the step Inspector
+        place = next(st["id"] for st in win.pstate.steps() if st["type"] == "place")
+        win.pstate.set_step(place)
+        vp.repaint()
+        shot("11_step_inspector.png")
+
+    def step_run():
+        win.pstate.set_step(None)
+        win._toggle_play()                                # Program -> Run, plays the program
+        stats["run_started_mode"] = win.mode
+
+    def step_run_mid():
+        shot("12_run_mid.png")
+
+    def step_run_end():
+        rep = s.report()
+        part = stats["ids"]["part"]
+        p = next(x for x in rep["parts"] if x["id"] == part)
+        under = s.cell.get(stats["ids"]["under"])
+        stats["run"] = {"cycle_s": rep["cycle_time_s"], "events": [e["event"] for e in rep.get("events", [])],
+                        "finished": s.finished, "part_final_mm": p["pos_mm"],
+                        "expected_on_top_of_mm": [round(under.pose.pos[0] * 1000), round(under.pose.pos[1] * 1000),
+                                                  394]}
+        shot("13_run_end.png")
+
+    def step_parts():
+        """Phase 3: import a STEP part through the dialog (grasp point clicked on the top
+        view), place it, add a bottle tray, look at them in the Inspector."""
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Pnt
+        from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+        from .ui.import_dialog import ImportDialog
+        win.set_mode("Build")
+        shape = BRepAlgoAPI_Fuse(BRepPrimAPI_MakeBox(gp_Pnt(-80, -50, 0), 160.0, 100.0, 20.0).Shape(),
+                                 BRepPrimAPI_MakeCylinder(30.0, 70.0).Shape()).Shape()   # a flanged hub
+        step = out / "hub.step"
+        w = STEPControl_Writer()
+        w.Transfer(shape, STEPControl_AsIs)
+        w.Write(str(step))
+        dlg = ImportDialog(str(step), win)
+        dlg.show()
+        dlg.mass.setValue(3.2)
+        dlg._mass_typed()
+        QApplication.processEvents()
+        # click the top view on the flange, left of the hub
+        tv = dlg.top
+        sc, ox, oy = tv._fit
+        mouse_on = (ox + sc * -0.06, oy - sc * 0.0)
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(*mouse_on), tv.mapToGlobal(QPointF(*mouse_on)),
+                         Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(tv, ev)
+        QApplication.processEvents()
+        dlg.grab().save(str(out / "15_import_dialog.png"))
+        t0 = time.perf_counter()
+        dlg._accept()
+        e = dlg.entry
+        stats["cad_import"] = {"seconds": round(time.perf_counter() - t0, 2), "size_mm":
+                               [round(v * 1000) for v in e["size"]], "mass_kg": e["mass"],
+                               "collision": e["collision_note"], "grasp_mm": [round(v * 1000) for v in e["grasp"]]}
+        win.library.reload()
+        key = f"part_{e['key']}"
+        stats["cad_import"]["tile_in_library"] = any(
+            win.library.list.item(i).data(Qt.ItemDataRole.UserRole) == key for i in range(win.library.list.count()))
+        res = s.stack.run("add_object", {"item": key, "pos": [0.9, -1.2, 0]})
+        tray = s.stack.run("add_object", {"item": "bottle_tray", "pos": [1.3, -1.2, 0]})["id"]
+        import mujoco
+        m = s.engine.model
+        stats["cad_import"]["mujoco_mass_kg"] = round(float(
+            m.body_mass[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, res["id"])]), 4)
+        s.engine.step(1.0)
+        p, _ = s.engine.object_world_pose(res["id"])
+        stats["cad_import"]["settled_drift_mm"] = round(float(np.linalg.norm(p - [0.9, -1.2, 0])) * 1000, 2)
+        s.reset()
+        vp.cam.lookat[:] = [1.1, -1.2, 0.1]
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 1.6, 120, -30
+        vp.set_selected(res["id"])
+        vp.repaint()
+        shot("16_cad_part_inspector.png")
+        vp.set_selected(tray)
+        vp.repaint()
+        shot("17_tray_inspector.png")
+
+    def step_grippers():
+        """Phase 4: drop the Robotiq 2F-85 tile on the robot (the program is re-fitted), the
+        Inspector's gripper section, a custom gripper through the wizard (TCP clicked on
+        the side view), then run the cell with it in physical grasp mode."""
+        import trimesh
+
+        from .ui.gripper_dialog import GripperDialog
+        win.set_mode("Build")
+        rid = s.cell.robots()[0].id
+        stats["grippers"] = {}
+        p, R = s.engine.tcp_pose(rid)
+        vp.cam.lookat[:] = p
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 2.2, 150, -18
+        vp.repaint()
+        x, y = vp.world_to_widget(p - R[:, 2] * 0.1)
+        vp.preview_drop("robotiq_2f85", x, y)
+        vp.repaint()
+        shot("18_gripper_drop_preview.png")
+        mounted = vp.commit_drop()
+        stats["grippers"]["drop_mounted_on"] = mounted
+        stats["grippers"]["after_drop"] = s.cell.get(rid).params.get("gripper")
+        stats["grippers"]["hint_after_drop"] = win.hint_lbl.text()
+        vp.cam.lookat[:] = p
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 1.1, 150, -18
+        vp.set_selected(rid)
+        vp.repaint()
+        shot("19_robotiq_inspector.png")
+        # custom gripper: a plate + 4 cups, made in trimesh
+        plate = trimesh.creation.box([0.30, 0.20, 0.02])
+        plate.apply_translation([0, 0, 0.06])
+        col = trimesh.creation.cylinder(0.03, 0.05)
+        col.apply_translation([0, 0, 0.025])
+        cups = [trimesh.creation.cylinder(0.022, 0.04) for _ in range(4)]
+        for c, (cx, cy) in zip(cups, [(-0.12, -0.07), (0.12, -0.07), (-0.12, 0.07), (0.12, 0.07)]):
+            c.apply_translation([cx, cy, 0.09])
+        stl = out / "my_vacuum_gripper.stl"
+        trimesh.util.concatenate([plate, col, *cups]).export(stl)
+        dlg = GripperDialog(str(stl), win)
+        dlg.show()
+        QApplication.processEvents()
+        sv = dlg.side
+        sc, ox, oy = sv._fit
+        tip = (ox + sc * 0.0, oy + sc * 0.11)              # click the cup faces on the side view
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(*tip), sv.mapToGlobal(QPointF(*tip)),
+                         Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(sv, ev)
+        dlg.mass.setValue(2.2)
+        QApplication.processEvents()
+        dlg.grab().save(str(out / "20_gripper_wizard.png"))
+        dlg._accept()
+        e = dlg.entry
+        key = "custom_" + e["key"]
+        win.library.reload()
+        stats["grippers"]["custom"] = {"key": key, "tcp_mm": [round(v * 1000, 1) for v in e["tcp"]],
+                                       "size_mm": [round(v * 1000) for v in e["size"]], "mass_kg": e["mass"],
+                                       "tile_in_library": any(win.library.list.item(i).data(Qt.ItemDataRole.UserRole)
+                                                              == key for i in range(win.library.list.count()))}
+        win._add_from_library(key)                        # double-click the tile: mounts on the selected robot
+        s.stack.run("mount_gripper", {"robot": rid, "mode": "physical"})
+        win.inspector.show_object(rid)
+        vp.repaint()
+        shot("21_custom_gripper.png")
+        rep = s.run_headless()
+        stats["grippers"]["custom_run"] = {"events": [(ev["event"], ev.get("grip_load_pct")) for ev in rep["events"]],
+                                           "peak_grip_load_pct": rep["robots"][0].get("peak_grip_load_pct"),
+                                           "dropped": rep["dropped_parts"]}
+        s.reset()
 
     def step_present():
-        shot("07_run.png")
+        vp.frame()
         win.set_mode("Present")
 
     def step_finish():
         try:
             vp.repaint()
-            shot("08_present.png")
+            shot("14_present.png")
             win.set_mode("Build")
             path = out / "selftest.cell"
             win.path = path
@@ -671,8 +1048,14 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
         return run
 
     # strictly sequential: each step schedules the next after a pause
-    plan = [(600, guard(step_build)), (1000, guard(step_drag)), (1000, guard(step_modes)),
-            (2400, guard(step_present)), (2000, step_finish)]
+    def planner_start(rid):
+        from .sim import planner
+        return planner.start_q(s.cell, rid)
+
+    plan = [(600, guard(step_build)), (1000, guard(step_drag)), (800, guard(step_program)),
+            (800, guard(step_tool_drag)), (800, guard(step_run)), (2500, guard(step_run_mid)),
+            (9000, guard(step_run_end)),
+            (800, guard(step_parts)), (800, guard(step_grippers)), (800, guard(step_present)), (2500, step_finish)]
 
     def chain(i=0):
         if i < len(plan):
