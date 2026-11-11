@@ -66,7 +66,7 @@ class LibraryItem:
     key: str                 # stable id used by the UI drag payload and MCP
     title: str
     subtitle: str
-    category: str            # Robots | Grippers | Stands | Pallets | Parts
+    category: str            # Robots | Grippers | Stands | Pallets | Conveyors | Parts
     kind: str
     params: dict[str, Any] = field(default_factory=dict)
     thumb: str | None = None    # image path for items not in assets/thumbnails (imported CAD parts)
@@ -100,6 +100,13 @@ ITEMS: list[LibraryItem] = [
                 {"size": [1.2, 0.8, 0.144]}),
     LibraryItem("us_pallet", "US pallet", "1219 × 1016 mm", "Pallets", "pallet",
                 {"size": [1.219, 1.016, 0.15]}),
+    # "feed" may be a part key: it is expanded when the conveyor is added (conveyor.make_feed)
+    LibraryItem("conveyor", "Conveyor 2 m", "Brings cartons", "Conveyors", "conveyor",
+                {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": "carton"}),
+    LibraryItem("conveyor_long", "Conveyor 3 m", "Brings cartons", "Conveyors", "conveyor",
+                {"size": [3.0, 0.6, 0.75], "speed": 0.3, "feed": "carton"}),
+    LibraryItem("conveyor_empty", "Conveyor (empty)", "Drop a part on it", "Conveyors", "conveyor",
+                {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": None}),
     LibraryItem("carton", "Carton", "400×300×250 · 8 kg", "Parts", "box",
                 {"size": [0.4, 0.3, 0.25], "mass": 8.0}),
     LibraryItem("small_box", "Small box", "250×200×180 · 2.5 kg", "Parts", "box",
@@ -150,4 +157,4 @@ def register(item: LibraryItem) -> None:
     else:
         ITEMS.append(item)
     ITEMS_BY_KEY[item.key] = item
-CATEGORIES = ["Robots", "Grippers", "Stands", "Pallets", "Parts"]
+CATEGORIES = ["Robots", "Grippers", "Stands", "Pallets", "Conveyors", "Parts"]

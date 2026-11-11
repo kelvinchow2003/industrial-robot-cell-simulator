@@ -141,7 +141,8 @@ def test_urscript_export():
     s, ids = _cell()
     s.stack.run("generate_pick_place", {"part": ids["box"], "target": ids["pal"]})
     txt = planner.to_urscript(s.cell, ids["rob"], s.plan(ids["rob"]))
-    assert txt.count("movej(") == 2 and txt.count("movel(") == 4
+    # pick and place each slow down for their last 80 mm, as in the simulation: 2 movels apiece
+    assert txt.count("movej(") == 2 and txt.count("movel(") == 6 and txt.count("v=0.250") == 2
     assert "set_tcp(p[0.00000, 0.00000, 0.13500" in txt and "set_standard_digital_out(0, True)" in txt
     assert txt.strip().endswith("cellsim_program()")
     # base frame: the carton on the table (+x in the cell) is behind the UR base (-x)
@@ -188,7 +189,7 @@ def test_headless_api_drives_programs(tmp_path):
     rep = b.call("run_program", {})
     assert rep["missed_picks"] == 0
     out = b.call("export_urscript", {"path": str(tmp_path / "pp")})
-    assert (tmp_path / "pp.script").read_text().count("movel(") == 4 and out["written"].endswith(".script")
+    assert (tmp_path / "pp.script").read_text().count("movel(") == 6 and out["written"].endswith(".script")
     b.close()
 
 

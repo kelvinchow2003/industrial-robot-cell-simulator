@@ -1,6 +1,6 @@
 # Industrial Robot Cell Simulator — Project Plan (rev 3)
 
-A tool for building **UR robot cells for sales demos** on the **MuJoCo**
+A tool for building **UR robot cells for sales demos** (and, from Phase 6, training AI picking models in simulation) on the **MuJoCo**
 physics engine. You drag robots, grippers, parts, pallets and conveyors into a
 cell, program the robot by **dragging and clicking**, and let real physics decide
 what happens to the parts. Cells are **built in a desktop app**, **shown in a
@@ -294,6 +294,50 @@ All are library items with thumbnails, and all are drag-and-drop.
   - Publishing is always an explicit action, never automatic.
 - **Tier 2 (v1.1)**: the same MJCF in MuJoCo WASM, with live physics. Customers can change the carton weight or pattern and rerun it.
 
+### 4.9 Learned picking: train an AI model in the app (added 2026-11-11)
+
+**Goal:** build, train and evaluate an AI model that picks and grasps parts, all inside the app.
+The model can be:
+- a VLM that decides *what* to pick and *where* to grasp, or
+- a vision-language-action (VLA) / visuomotor policy that drives the arm itself.
+
+The data, the training runs and the evaluation rollouts all happen in simulation, in a new
+**Train** mode. A trained model then becomes a program card ("AI pick: *the blue bottle*") that
+any cell can use, in demos or with Claude.
+
+**Prerequisite: real contact grasping.** Today every grasp is a force-limited weld. "Physical"
+mode only measures the load; it doesn't simulate fingers or cups holding a part. A model can't
+learn to grasp from that. This feature therefore needs a third grasp mode, **Contact**:
+- jaws hold by collision and friction (the Menagerie 2F-85 already has pad geometry);
+- vacuum holds by a seal model: suction force only while the cup is flat on a face and fully
+  covered, with leaks on edges and on sacks.
+
+Contact mode is also worth having on its own: it makes "will this grip slip?" fully physical.
+
+**Pieces** (headless core + MCP tool + UI, as for every phase):
+
+| Piece | What it is |
+|---|---|
+| **Sensors** | MuJoCo cameras placed like real ones: a wrist camera on the flange, overhead and side cameras (drag them in from the library like any object). Each gives RGB, depth and segmentation, plus joint states and gripper state. |
+| **Scene randomiser** | Task templates ("pick {part} → {target}", bin picking, "pick the {colour} one"). Each randomises which parts, how many, their poses (including piles in a bin), colours and textures, lighting, camera jitter, mass and friction, from a seed. Every episode can be reproduced. |
+| **Expert demonstrations** | The existing planner is the "teacher": a grasp sampler picks a grasp that physics confirms in Contact mode, then IK and motion run as today. This generates thousands of labelled episodes headless (several processes). Demos can also be taught by hand in the app (drag the tool), and failures are kept as negative examples. |
+| **Dataset** | Written in the **LeRobot** format (parquet + mp4 + metadata), so it works directly with open-source trainers. The app shows a browser of episodes (scrub a recording, keep or reject it) and dataset stats. |
+| **Model tiers** | 1. **VLM planner (no training):** a VLM (Claude through the API, or a local open VLM) sees the camera image and the instruction, and returns the part, grasp point, angle and width; the motion stack carries it out. Fastest to a demo. 2. **Grasp network:** a small CNN that maps depth/RGB to a grasp pose and width, trained on physics-verified sim grasps. Trains locally. 3. **Visuomotor policy / VLA:** ACT or Diffusion Policy (small, trains locally), SmolVLA (~450M, local and tight on 6 GB), or OpenVLA / π0 (cloud GPU: the dataset is exported, trained remotely and the checkpoint pulled back). 4. **RL fine-tuning (optional):** PPO on grasping in many parallel sims. CPU MuJoCo works on Windows; GPU MJX / MuJoCo Warp need Linux / WSL2. |
+| **Train mode (UI)** | Tabs: **Data** (template, randomisation sliders, number of episodes → generate, progress, episode browser) · **Train** (model type, settings, start / stop, live loss curves, GPU use, checkpoints) · **Evaluate** (N held-out random scenes, played in the viewport). Training runs in a **separate worker process** with its own Python 3.12 + PyTorch-CUDA environment, so the app (Python 3.14) stays light; the app starts it, streams its progress and loads its checkpoints. |
+| **Evaluation** | Success rate, grasp success, grip load %, time per pick, collisions. Failures are grouped by kind (missed, slipped, collided, timed out) with a short video of each. Models can be compared side by side; results are saved with the model card. |
+| **Use it** | An **AI pick** program card ("pick *the red can* and place it on Table 1") runs a chosen model in closed loop inside any cell, with the same report as other runs. **Claude** gets the same pipeline as tools: `add_camera`, `generate_dataset`, `train_model`, `evaluate_model`, `list_models`, plus an AI pick step. Claude can also *be* the VLM planner. |
+
+**This PC:** an RTX 2060 (6 GB) and 16 GB RAM.
+- **Fits locally:** dataset generation, the grasp network, ACT / Diffusion Policy, and SmolVLA (tight).
+- **Needs a cloud GPU (24–80 GB):** fine-tuning OpenVLA / π0 / any 7B-class VLA. Plan on a
+  rented GPU, or a later machine.
+- **Rough times:** about 1,000 pick episodes take ~1–3 h of CPU at 3–10× real time; an ACT run
+  takes a few hours on the 2060.
+
+**Sim-to-real (honest scope):** domain randomisation and real camera intrinsics and placement make a
+policy *likely* to transfer, but running a model on a real UR (RTDE + a real camera) is outside
+v1. This feature is first for demos, model development and grasp R&D.
+
 ---
 
 ## 5. Phases (reordered for rev 3)
@@ -312,10 +356,11 @@ Changes from rev 2:
 | **3** | **Parts** (≈2 wk) | Carton/bottle/tray/bag generators, CAD import dialog (drag from Explorer), weight → inertia, collision fitting, grasp-point clicking, part library | A STEP part at 2.5 kg reads 2.5 kg in MuJoCo; a 6-layer stack is stable; Claude imports a part by path |
 | **4** | **Grippers** (≈2 wk) | Library (vacuum zoned, jaw, Robotiq 2F-85, bag fork/clamp), drag-onto-flange mounting, custom gripper wizard, assisted/physical grasp | Pick & place works with every gripper; Claude mounts and configures one |
 | **5** | **Palletizing + conveyors** (≈3 wk) | Conveyor, spawner, photo-eye; wizard + drag-and-drop layer editor; cartons/bags/packs; multi-pick; diagnostics | A 5-layer EUR interlock pallet built in < 10 min by hand **and** from one prompt to Claude; runs at ≥1× real time |
-| **6** | **Rail, multi-robot, machine tending** (≈3 wk) | Lift/track (generic + presets), RailMove, robot models batch 2 (UR5e/UR3e), signals, shared zones, scheduler + Gantt, CNC prop, templates | A UR20 on a lift builds an 8-layer pallet; two robots share an infeed with no collisions; Claude builds both cells |
-| **7** | **Browser viewer + gallery** (≈2 wk) | HTML replay export, gallery site, one-click Publish, `export_web`/`publish_gallery` tools | A recorded two-robot run plays smoothly on a phone; publishing gives a link in one click |
-| **8** | **Demo polish** (≈2 wk) | Present mode, camera fly-throughs, MP4/GIF, logo, spec-sheet PDF, onboarding/empty states, model batches 3–4 (UR7e/UR12e/UR16e, UR15/newest) | All usability targets in §2.5 are met by a first-time user |
-| **9** | **v1.1** | Live MuJoCo WASM in the browser, flexcomp bags, physical-grasp tuning library | A customer changes carton weight in the browser and the run replays live |
+| **6** | **AI picking: build + train a model in the app** (≈6–8 wk, §4.9) — 6a cameras + VLM planner + AI pick card (demo first) · 6b contact grasping + scene randomiser + expert demos + LeRobot datasets · 6c Train mode: grasp network, ACT / SmolVLA training on the RTX 2060, evaluation · 6d (later) cloud VLA fine-tune export / import + optional RL | Contact grasp mode, sim cameras, task templates, expert demos, dataset browser, training worker, evaluation, AI pick card, MCP tools | From the app (and from one prompt to Claude): generate 1,000 randomised bin-picking episodes, train a policy on the RTX 2060, and evaluate it at ≥ 80 % success on unseen scenes; the "pick the red can" demo works with the VLM planner |
+| **7** | **Rail, multi-robot, machine tending** (≈3 wk) | Lift/track (generic + presets), RailMove, robot models batch 2 (UR5e/UR3e), signals, shared zones, scheduler + Gantt, CNC prop, templates | A UR20 on a lift builds an 8-layer pallet; two robots share an infeed with no collisions; Claude builds both cells |
+| **8** | **Browser viewer + gallery** (≈2 wk) | HTML replay export, gallery site, one-click Publish, `export_web`/`publish_gallery` tools | A recorded two-robot run plays smoothly on a phone; publishing gives a link in one click |
+| **9** | **Demo polish** (≈2 wk) | Present mode, camera fly-throughs, MP4/GIF, logo, spec-sheet PDF, onboarding/empty states, model batches 3–4 (UR7e/UR12e/UR16e, UR15/newest) | All usability targets in §2.5 are met by a first-time user |
+| **10** | **v1.1** | Live MuJoCo WASM in the browser, flexcomp bags, physical-grasp tuning library | A customer changes carton weight in the browser and the run replays live |
 
 Rough total for v1 (phases 0–8): **about 20–24 weeks** part-time. About 4
 weeks were added over rev 2 for the design pass, overlay/drag system and command layer.
@@ -371,6 +416,10 @@ The old UI (`ui/`, `gui/`) is **not** reused; the new UX is built fresh.
 2. **Gallery host**: which account/service (Vercel is suggested), and should a password option exist for customer-specific demos?
 3. **Branding**: company logo and colours for the theme, Present mode and the gallery?
 4. **Extra features**: rev 3 adds the UX work and MCP-first design. List any other features you had in mind and they'll be slotted into a phase.
+5. ~~AI picking: when / what for / compute~~ — **decided 2026-11-11**:
+   - it comes **next, as Phase 6**, before rail / multi-robot (the later phases move down one);
+   - **both purposes, demo first** (VLM planner first, then contact grasping, datasets and trained policies);
+   - **local first** on the RTX 2060, with cloud-GPU export / import for big VLAs added later.
 
 ---
 
@@ -522,3 +571,35 @@ without that part the cell still opens and the part shows as a red box.
 - Custom CAD grippers are one rigid mesh: a CAD jaw's fingers don't move.
 - Grip capacity uses the part material's friction against the pad, and simple pad-size lever arms. Good for "comfortable / marginal / too weak", not a vendor sizing tool.
 - The planner still doesn't check the arm itself against tables (Phase 2 limit). A short tool can sweep a part off a table that sits too close to the robot.
+
+
+---
+
+## 14. Phase 5 results (2026-11-11)
+
+| Target | Result |
+|---|---|
+| **Conveyor, spawner, photo-eye** | One library item, the **conveyor** (2 m / 3 m / empty), carries all three. **Feed:** a part key, set by dropping a part tile on the belt; parts are pre-built in a pool parked under the floor and dropped at the entry whenever it is clear. **Belt:** a friction-limited drive, with **zero-pressure accumulation** (queued parts wait 30 mm apart, so nothing pushes on the pick), parts centred and squared like guide rails would. **Photo-eye:** at the end stop; robots wait above it until a part is there (20 s timeout, then a missed pick with the reason). |
+| **Patterns** | `pallet_pattern.py`. **Column** (densest grid), **interlock** (best two-orientation layout whose even layer really bridges the seams: 7 / layer for 400×300 on EUR against 8 in column, 19 against 18 for 250×200), **pinwheel**, **custom**. Gap and overhang allowance. Stack order is farthest from the robot first, and each box **slides in from its open side**. Checks before running: overlaps, overhang > 30 mm, < 60 % support on the layer below, seams lining up, no gap. |
+| **Wizard + drag-and-drop layer editor** | Pallet Inspector → "Palletize this pallet…", Program → "Palletize…" or the Palletize block. A top view of the layer: drag boxes (they snap to edges, neighbours and a 5 mm grid), double-click / R turns one, Delete removes it, "+ Box" adds one. Odd and even layers are edited separately ("same / turned 180° / mirrored"). Bad boxes turn red, and the numbers show the place order. Live summary: boxes, height, load, warnings. |
+| **One Palletize card** | The planner expands it per box: above the end stop, wait for the photo-eye, pick, lift clear of the queue, above the box's spot, tuck in, release, retract. A box the robot can't do is **skipped with the reason** ("3 of 8 boxes can't be placed — Box 1: Out of reach — 200 mm too far"). Program mode shows the planned stack as ghost boxes (amber / red where there's a problem), the timeline has a tick per box, and Run mode counts boxes on the pallet. URScript writes every box out, with `get_standard_digital_in(0)` for the photo-eye and the slow last 80 mm as its own movel. |
+| **Diagnostics after a run** | Per box: shifted / tipped / fell / dropped (nothing under it), with a fix ("isn't well supported by the layer below — use interlock or column, less overhang"). Also boxes placed, boxes per hour, time waiting for the conveyor, and parts fed. |
+| **5-layer EUR interlock pallet** | 35 cartons (8 kg) from a conveyor onto a EUR pallet, with a UR20 and 4-cup vacuum: **35 / 35 placed, stable, no misses**, ~310 boxes/h at 70 % speed. In the app: 4 tile drops, the wizard, Write program. **From one prompt:** `add_conveyor`, `add_pallet`, `palletize(pattern="interlock", layers=5)`. |
+| **≥ 1× real time** | MuJoCo 4 **sleeping** is on: settled boxes cost nothing until touched. A 35-box run simulates at 2.4–13× real time (1.3–2.9× without sleeping). Planning a 35-box card takes ~1.5 s cold, < 1 s warm (FK 2× faster, IK every 3rd sample of straight moves, repeated moves cached, free moves seeded from the previous box). |
+| **Claude** | 49 MCP tools (+4): `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet`. `generate_pick_place(part=<conveyor id>)` picks "the next part it brings". `get_program` shows seconds per box and per-box problems; `run_program` gives the pallet report. |
+| Tests | 87 pass (+12 in `tests/test_palletizing.py`): patterns + checks, feed / queue / photo-eye, palletize plans every box with one posture, a physics run where every box lands within 15 mm, a box hanging off the edge is reported, out-of-reach boxes are skipped, edit + undo + URScript, picking from a conveyor, Claude's tools. The app self-test drops a conveyor and a carton on it, uses the wizard (a box turned in the layer editor), runs 14 boxes (14 / 14, 3.4× real time) and screenshots it. |
+
+**Lessons:**
+1. A belt that drives parts by friction against a static belt geom can't move anything. The belt geom needs ~0 friction (with contact priority), and the "belt" is a friction-limited force towards belt speed.
+2. An accumulating belt with full back-pressure pushes the whole queue's force into the part being picked. Zero-pressure accumulation fixed grip loads of 400 %+.
+3. Parts that only exist during a run (the conveyor's queue) must still be **obstacles for the planner**. The lift height and the carried-part check now include the queue.
+4. IK continuity alone flipped the arm into a "reach back over the shoulder" posture, sweeping the upper arm through the conveyor. Postures outside the normal shoulder band are now penalised and reported.
+5. Park pooled bodies near the cell, not far away: the model extent sets the camera fit and the shadow map, which went jagged.
+6. With MuJoCo sleeping on, a static body moved by editing keeps its cached pose until a forward pass with sleeping off; moved parts must be woken.
+
+**Not yet / known limits:**
+- **Multi-pick** (2 boxes per grip), slip sheets and label-out aren't in yet.
+- The planner still doesn't check the arm against the cell (only the carried part). The posture rule and the per-box report catch the common cases.
+- Picks come only from a conveyor's end stop (a fixed pick station is a conveyor with no belt run).
+- A Palletize card plans every box (~1.5 s for 35); very tall or multi-pallet cells will make edits feel slower.
+- Layouts are rectangles on a flat pallet; bags are treated as boxes for patterns.

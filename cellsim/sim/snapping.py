@@ -27,7 +27,7 @@ GRID = 0.010
 CENTRE_SNAP = 0.06
 ALIGN_SNAP = 0.025
 #: kinds whose top surface other things can stand on
-SUPPORT_KINDS = ("pedestal", "table", "pallet", "box", "tray", "bag")
+SUPPORT_KINDS = ("pedestal", "table", "pallet", "conveyor", "box", "tray", "bag")
 
 #: approximate base radius per robot model (m) — for footprints & guides
 ROBOT_BASE_RADIUS = {"UR3e": 0.064, "UR5e": 0.075, "UR10e": 0.095, "UR16e": 0.095,

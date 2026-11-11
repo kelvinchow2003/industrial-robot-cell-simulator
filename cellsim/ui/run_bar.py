@@ -4,14 +4,14 @@ time, and a timeline with one lane per robot (click or drag to scrub).
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..sim import program as P
 
-SEG = {"move": "#cfe0fb", "pick": "#bfe8d2", "place": "#f6c9c9", "wait": "#e5e8ec"}
-SEG_EDGE = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794"}
+SEG = {"move": "#cfe0fb", "pick": "#bfe8d2", "place": "#f6c9c9", "wait": "#e5e8ec", "palletize": "#ffe6bd"}
+SEG_EDGE = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12"}
 LANE_LABEL_W = 84
 
 
@@ -85,14 +85,23 @@ class Timeline(QWidget):
                 p.setPen(QPen(QColor("#d64545" if bad else SEG_EDGE[sp.type]), 1))
                 p.setBrush(QColor("#fde8e8" if bad else SEG[sp.type]))
                 p.drawRoundedRect(r, 4, 4)
+                if sp.type == "palletize" and sp.boxes and r.width() / len(sp.boxes) > 3:
+                    p.setPen(QPen(QColor(214, 138, 18, 110), 1))       # one tick per box
+                    for b in sp.boxes[1:]:
+                        bx = x0 + b.t0 / span * w
+                        p.drawLine(QPointF(bx, y + 3), QPointF(bx, y + lane_h - 6))
                 if r.width() > 18:
                     p.setPen(QColor("#1b2430"))
-                    p.drawText(r, Qt.AlignmentFlag.AlignCenter, str(n))
-        # play-head
-        t = self.session.run_time
-        x = x0 + min(t, span) / span * w
-        p.setPen(QPen(QColor("#1b2430"), 2))
-        p.drawLine(int(x), 0, int(x), self.height())
+                    label = str(n) if sp.type != "palletize" or r.width() < 120 else \
+                        f"{n} · Palletize {len(sp.boxes)} boxes"
+                    p.drawText(r, Qt.AlignmentFlag.AlignCenter, label)
+            # play-head: where this robot is along its own program (it pauses while waiting for a part)
+            runner = self.session.runner
+            t = runner.clock(rid) if runner is not None else 0.0
+            x = x0 + min(t, span) / span * w
+            waiting = runner is not None and runner.waiting(rid)
+            p.setPen(QPen(QColor("#c7811a" if waiting else "#1b2430"), 2))
+            p.drawLine(QPointF(x, y - 1), QPointF(x, y + lane_h - 2))
 
 
 class RunBar(QFrame):
@@ -163,11 +172,18 @@ class RunBar(QFrame):
         s = self.session
         self.play.setText("⏸  Pause" if s.playing else "▶  Play")
         cyc = s.cycle_time
-        self.time.setText(f"{s.run_time:5.2f} / {cyc:.2f} s" if cyc else f"t {s.engine.time:.2f} s")
-        places = sum(1 for p in s.cell.programs.values() for st in p.get("steps", []) if st["type"] == "place")
+        self.time.setText(f"{min(s.run_time, s.run_length):5.2f} / {s.run_length:.2f} s" if cyc
+                          else f"t {s.engine.time:.2f} s")
+        plans = s.plans().values()
+        places = sum(pl.places for pl in plans)
+        boxes = sum(len(sp.boxes) for pl in plans for sp in pl.steps if sp.type == "palletize")
         txt = f"Cycle {cyc:.1f} s" if cyc else ""
         if places and cyc:
-            txt += f"   ·   {3600 * places / cyc:.0f} places / h"
+            txt += f"   ·   {3600 * places / cyc:.0f} {'boxes' if boxes else 'places'} / h"
+        if s.runner is not None and boxes:
+            txt += f"   ·   📦 {len(s.runner.placed)} / {boxes} on the pallet"
+            if any(s.runner.waiting(r) for r in s.plans()):
+                txt += "  (waiting for the conveyor)"
         if s.runner is not None:
             missed = sum(1 for e in s.runner.log if e.kind == "missed")
             if missed:

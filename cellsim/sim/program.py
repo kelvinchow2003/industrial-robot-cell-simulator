@@ -12,6 +12,9 @@ Step types (one card each in the program strip)::
     pick   straight move to the grasp point, then grip whatever part is there
     place  straight move to the release point, then let go
     wait   pause for ``seconds``
+    palletize  a whole pallet from a conveyor: ``source`` (conveyor id),
+           ``pallet`` (id) and ``pattern`` (see ``pallet_pattern``) — the planner
+           expands it into a pick & place per box
 
 Everything is JSON (SI units: metres, radians) so commands can snapshot it for
 undo and the API can hand it straight to Claude. No Qt / MuJoCo in here.
@@ -25,7 +28,7 @@ import numpy as np
 
 from .cell import Cell, CellObject
 
-STEP_TYPES = ("move", "pick", "place", "wait")
+STEP_TYPES = ("move", "pick", "place", "wait", "palletize")
 MOTIONS = ("joint", "linear")
 
 #: Pointing straight down, yaw 0 (tool z = world -z).
@@ -42,6 +45,7 @@ STEP_STYLE = {
     "pick": ("🟩", "#e3f6ec"),
     "place": ("🟥", "#fde8e8"),
     "wait": ("⏱", "#f1f3f5"),
+    "palletize": ("📦", "#fff1d6"),
 }
 
 
@@ -89,6 +93,11 @@ def make_step(stype: str, sid: str, **kw) -> dict:
     if stype == "wait":
         step["seconds"] = float(kw.get("seconds", 1.0))
         return step
+    if stype == "palletize":
+        from .pallet_pattern import DEFAULT_SPEC
+        step.update(source=kw.get("source"), pallet=kw.get("pallet"),
+                    pattern={**DEFAULT_SPEC, **(kw.get("pattern") or {})}, speed=float(kw.get("speed", 1.0)))
+        return step
     step.update(ref=kw.get("ref"), pos=[float(v) for v in kw.get("pos", [0, 0, 0])],
                 rpy=[float(v) for v in kw.get("rpy", DOWN)],
                 motion="linear" if stype in ("pick", "place") else kw.get("motion", "joint"),
@@ -126,9 +135,16 @@ def object_frame(obj: CellObject | None) -> np.ndarray:
     return T
 
 
+def has_pose(step: dict) -> bool:
+    """Does this step have one waypoint (move / pick / place)? Wait and Palletize don't."""
+    return step.get("type") in ("move", "pick", "place")
+
+
 def step_world(cell: Cell, step: dict) -> np.ndarray:
     """World 4x4 pose of a step's waypoint (tool frame). Raises KeyError if its
-    reference object is gone."""
+    reference object is gone (or it has no single waypoint, like a Palletize card)."""
+    if not has_pose(step):
+        raise KeyError(f"A {step.get('type')} step has no single waypoint")
     ref = step.get("ref")
     if ref is not None and ref not in cell.objects:
         raise KeyError(f"This step is tied to '{ref}', which is no longer in the cell")
@@ -159,6 +175,9 @@ def step_title(cell: Cell, step: dict) -> str:
     t = step["type"]
     if t == "wait":
         return f"Wait {step.get('seconds', 1.0):g} s"
+    if t == "palletize":
+        pal = cell.objects.get(step.get("pallet") or "")
+        return f"Palletize {pal.name}" if pal else "Palletize"
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"
@@ -170,6 +189,8 @@ def step_subtitle(cell: Cell, step: dict) -> str:
     t = step["type"]
     if t == "wait":
         return "pause"
+    if t == "palletize":
+        return palletize_summary(cell, step)
     ref = cell.objects.get(step.get("ref") or "")
     mot = "straight" if step.get("motion") == "linear" else "free move"
     spd = f" · {step.get('speed', 1.0) * 100:.0f}%" if abs(step.get("speed", 1.0) - 1.0) > 1e-6 else ""
@@ -187,6 +208,9 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
         d = {"step": s["id"], "index": i, "type": s["type"], "title": step_title(cell, s)}
         if s["type"] == "wait":
             d["seconds"] = s.get("seconds", 1.0)
+        elif s["type"] == "palletize":
+            d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
+                     summary=palletize_summary(cell, s), **pattern_mm(s.get("pattern") or {}))
         else:
             d.update(relative_to=s.get("ref"), motion=s.get("motion"), speed_pct=round(s.get("speed", 1) * 100),
                      pos_mm=[round(v * 1000, 1) for v in s["pos"]],
@@ -198,6 +222,31 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
                 d["problem"] = str(e.args[0])
         out.append(d)
     return out
+
+
+def pattern_mm(spec: dict) -> dict:
+    """A pattern spec for the API (mm / degrees)."""
+    out = {"pattern": spec.get("pattern"), "layers": spec.get("layers"),
+           "gap_mm": round(float(spec.get("gap", 0)) * 1000, 1),
+           "overhang_mm": round(float(spec.get("overhang", 0)) * 1000, 1)}
+    for k in ("a", "b"):
+        if spec.get(k) is not None:
+            out["layout_odd_mm" if k == "a" else "layout_even_mm"] = [
+                [round(x * 1000), round(y * 1000), round(math.degrees(yaw))] for x, y, yaw in spec[k]]
+    return out
+
+
+def palletize_summary(cell: Cell, step: dict) -> str:
+    """"35 boxes · 5 layers · interlock" (or why it can't be worked out)."""
+    from . import conveyor
+    from .pallet_pattern import PATTERN_TITLES
+    spec = step.get("pattern") or {}
+    try:
+        st = conveyor.boxes_of(cell, step)
+    except (KeyError, ValueError) as e:
+        return str(e.args[0]) if e.args else "not set up"
+    return (f"{len(st.boxes)} boxes · {len(st.per_layer)} layers · "
+            f"{PATTERN_TITLES.get(spec.get('pattern'), spec.get('pattern', '')).lower()}")
 
 
 def copy_programs(cell: Cell) -> dict:

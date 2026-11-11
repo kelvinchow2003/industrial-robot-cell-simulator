@@ -121,6 +121,8 @@ def _assess(kin: Kinematics, q: np.ndarray, T: np.ndarray, reach_m: float) -> Re
     hit = singularity.check(kin, q, _WARN_LIMITS)
     if hit is not None:
         return Reach(WARN, f"Close to a singularity — {_plain_sing(hit)}", q)
+    if _back_reach(q) > 0:
+        return Reach(WARN, "The arm has to reach back over itself here — bring the target closer to the robot", q)
     flange = T[:3, 3] - T[:3, 2] * kin._tcp[2, 3]
     stretch = np.linalg.norm(flange - _shoulder(kin)) / reach_m
     if stretch > 0.93:
@@ -149,6 +151,17 @@ def _seeds(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray)
     return [prefer, faced_p, faced, home]
 
 
+#: shoulder-lift band (rad) of a normal "reach forward" posture: from straight up and back a bit
+#: (-155°) to a little below horizontal forward (+20°); outside it the arm reaches back over itself
+_SHOULDER_BAND = (math.radians(-155), math.radians(20))
+
+
+def _back_reach(q) -> float:
+    """How far (rad) the shoulder is outside the normal reach-forward band (0 = inside)."""
+    a = math.remainder(float(q[1]) - (_SHOULDER_BAND[0] + _SHOULDER_BAND[1]) / 2, 2 * math.pi)
+    return max(0.0, abs(a) - (_SHOULDER_BAND[1] - _SHOULDER_BAND[0]) / 2)
+
+
 def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
           max_iter: int = 120, quick: bool = False) -> np.ndarray | None:
     """Joint solution for world tool pose ``T`` near ``prefer``, or None."""
@@ -164,9 +177,14 @@ def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
         # continuity first; a little bonus for dexterity
         cost = float(np.sum(np.abs(q - prefer) * [1.5, 1.2, 1.0, 0.6, 0.6, 0.3]))
         cost -= 2.0 * min(singularity.sigma_min(kin, q), 0.2)
+        # avoid reaching back over the shoulder (upper arm past horizontal): it sweeps the
+        # whole cell and is never how a UR is taught
+        back = _back_reach(q)
+        cost += 4.0 + 10.0 * back if back > 0 else 0.0
         if cost < best_cost:
             best, best_cost = q, cost
-        if k == 0 and (quick or (np.max(np.abs(q - prefer)) < 2.0 and singularity.wrist_margin(q) > 15)):
+        if k == 0 and (quick or (np.max(np.abs(q - prefer)) < 0.8 and singularity.wrist_margin(q) > 15
+                                 and _back_reach(q) == 0)):
             break                     # the warm start landed nearby on a healthy branch: take it
     return best
 
@@ -205,6 +223,24 @@ def reach_check(cell: Cell, rid: str, T: np.ndarray, prefer=None, quick: bool = 
 
 # --------------------------------------------------------------------------- trajectory
 @dataclass
+class BoxPlan:
+    """One box of a Palletize card."""
+    index: int
+    layer: int
+    level: str = OK
+    reason: str = ""
+    T_part: np.ndarray | None = None     # world pose the box should end up in (its frame: bottom centre)
+    t0: float = 0.0
+    t1: float = 0.0
+    #: (step kind, motion, world tool pose, joints) of every waypoint — for URScript
+    moves: list = field(default_factory=list)
+
+    @property
+    def title(self) -> str:
+        return f"Box {self.index + 1} (layer {self.layer + 1})"
+
+
+@dataclass
 class StepPlan:
     id: str
     type: str
@@ -214,6 +250,7 @@ class StepPlan:
     q: np.ndarray | None = None
     t0: float = 0.0
     t1: float = 0.0
+    boxes: list[BoxPlan] = field(default_factory=list)      # palletize only
 
 
 @dataclass
@@ -222,8 +259,9 @@ class Plan:
     steps: list[StepPlan] = field(default_factory=list)
     times: np.ndarray = field(default_factory=lambda: np.zeros(1))
     q: np.ndarray = field(default_factory=lambda: np.zeros((1, 6)))
-    #: (time, "grip" | "release", step id)
-    events: list[tuple[float, str, str]] = field(default_factory=list)
+    #: (time, kind, step id, extra): kind "grip" / "release" (extra = box index or None),
+    #: "need" (extra = conveyor id: wait here until its photo-eye sees a part)
+    events: list[tuple[float, str, str, object]] = field(default_factory=list)
     picks: int = 0
 
     @property
@@ -233,6 +271,11 @@ class Plan:
     @property
     def level(self) -> str:
         return max((s.level for s in self.steps), key=_RANK.get, default=OK)
+
+    @property
+    def places(self) -> int:
+        """Parts put down per cycle (place steps + palletized boxes)."""
+        return sum(len(s.boxes) if s.type == "palletize" else s.type == "place" for s in self.steps)
 
     def step(self, sid: str) -> StepPlan | None:
         return next((s for s in self.steps if s.id == sid), None)
@@ -305,28 +348,62 @@ def _linear_segment(kin: Kinematics, q0, T0, T1, v: float, home) -> tuple[np.nda
     d, th = float(np.linalg.norm(p1 - p0)), float(np.linalg.norm(dR))
     T, acc = max(_profile(d, v, LINEAR_ACCEL), _profile(th, ROT_SPEED, 2 * ROT_SPEED), key=lambda x: x[0])
     n = max(2, math.ceil(max(T, 0.1) / DT))
+    key = (kin.model.name, *np.round(q0, 5), *np.round(T0[:3].ravel(), 5), *np.round(T1[:3].ravel(), 5),
+           round(v, 5), *np.round(kin.base_pose()[:3].ravel(), 5), *np.round(kin._tcp[:3, 3], 5))
+    hit = _SEG_CACHE.get(key)
+    if hit is not None:
+        return hit[0].copy() if hit[0] is not None else None, hit[1]
+    s_all = _trap_s(n, acc)
     out = np.zeros((n, 6))
-    q = np.asarray(q0, float)
-    for i, s in enumerate(_trap_s(n, acc)):
+    # IK every IK_EVERY samples (and the last one); joints interpolated between — a
+    # few cm apart at most, so the tool stays within a fraction of a mm of the line
+    solve_at = sorted(set(range(IK_EVERY - 1, n, IK_EVERY)) | {n - 1})
+    q, prev_i, prev_q = np.asarray(q0, float), -1, np.asarray(q0, float)
+    for i in solve_at:
+        s = s_all[i]
         T = np.eye(4)
         T[:3, :3] = rotvec_to_matrix(dR * s) @ T0[:3, :3]
         T[:3, 3] = p0 + s * (p1 - p0)
         res = kin.inverse(_pose_vec(T), q_init=q, max_iter=60)
         if not res.success:
-            return None, "The straight line leaves the robot's reach — make it a free move or move the target"
+            return _seg_done(key, None, "The straight line leaves the robot's reach — make it a free move or "
+                                        "move the target")
         qn = _unwrap(res.q, q, kin)
-        if np.max(np.abs(qn - q)) > 0.5:
-            return None, "The straight line needs the arm to flip — make it a free move"
-        q = out[i] = qn
-    return out, ""
+        if np.max(np.abs(qn - q)) > 0.5 * (i - prev_i):
+            return _seg_done(key, None, "The straight line needs the arm to flip — make it a free move")
+        for j in range(prev_i + 1, i + 1):
+            a = (j - prev_i) / (i - prev_i)
+            out[j] = prev_q + a * (qn - prev_q)
+        q = prev_q = qn
+        prev_i = i
+    return _seg_done(key, out, "")
+
+
+#: solve IK on every IK_EVERY-th sample of a straight move
+IK_EVERY = 3
+_SEG_CACHE: dict = {}
+
+
+def _seg_done(key, seg, why: str):
+    if len(_SEG_CACHE) > 4000:
+        _SEG_CACHE.clear()
+    _SEG_CACHE[key] = (None if seg is None else seg.copy(), why)
+    return seg, why
+
+
+def _virtual_parts(cell: Cell) -> list:
+    """Stand-ins for the part waiting at the end of every conveyor that has a feed."""
+    from . import conveyor
+    return [p for o in cell.objects.values() if conveyor.is_conveyor(o) for p in [conveyor.next_part(o)] if p]
 
 
 def _part_at(cell: Cell, T: np.ndarray, g: G.GripperSpec):
-    """The part gripper ``g`` at tool pose T would hold (at its grasp point / top face), if any."""
+    """The part gripper ``g`` at tool pose T would hold (at its grasp point / top face), if any —
+    including the part a conveyor brings to its end stop."""
     from . import parts
     p = np.append(T[:3, 3], 1.0)
     best, best_d = None, math.inf
-    for o in cell.objects.values():
+    for o in [*cell.objects.values(), *_virtual_parts(cell)]:
         if not parts.is_part(o):
             continue
         local = np.linalg.inv(P.object_frame(o)) @ p
@@ -342,135 +419,340 @@ def tool_y_in_part(part, T: np.ndarray) -> np.ndarray:
     return (np.linalg.inv(P.object_frame(part))[:3, :3] @ T[:3, 1])[:2]
 
 
-def _carried_hit(cell: Cell, kin: Kinematics, carry, seg: np.ndarray, every: int = 2):
-    """The first thing a carried part would pass through along ``seg`` (or None)."""
+def _carried_hit(cell: Cell, kin: Kinematics, carry, seg: np.ndarray, every: int = 2, extra=()):
+    """The first thing a carried part would pass through along ``seg`` (or None).
+    ``extra`` = more solids (as ``_solids`` rows), e.g. boxes already on a pallet."""
     from . import snapping
     part, rel = carry
     hx, hy = snapping.half_extents(part.kind, part.params)
     h = snapping.height(part.kind, part.params)
-    solids = _solids(cell, {part.id})
+    solids = [*_solids(cell, {part.id}), *extra]
+    if not solids:
+        return None
+    # cheap filters first (height band, bounding circles), the exact rectangle test only for the rest
+    zlo = np.array([s[4] for s in solids])
+    zhi = np.array([s[5] for s in solids])
+    cen = np.array([s[1] for s in solids], float)
+    rad = np.array([math.hypot(*s[2]) for s in solids]) + math.hypot(hx, hy)
     for q in seg[::every]:
         F = kin.forward(q) @ rel
-        c, yaw, z0 = F[:2, 3], math.atan2(F[1, 0], F[0, 0]), float(F[2, 3])
-        for o, oc, oh, oyaw, oz0, oz1 in solids:
-            if min(z0 + h, oz1) - max(z0, oz0) > TOUCH and _rect_overlap(c, (hx, hy), yaw, oc, oh, oyaw, TOUCH):
+        c, z0 = F[:2, 3], float(F[2, 3])
+        near = (np.minimum(z0 + h, zhi) - np.maximum(z0, zlo) > TOUCH) &                (np.hypot(*(cen - c).T) < rad - TOUCH)
+        if not near.any():
+            continue
+        yaw = math.atan2(F[1, 0], F[0, 0])
+        for k in np.flatnonzero(near):
+            o, oc, oh, oyaw, _, _ = solids[k]
+            if _rect_overlap(c, (hx, hy), yaw, oc, oh, oyaw, TOUCH):
                 return o
     return None
 
 
+class _Named:
+    def __init__(self, name: str):
+        self.name = name
+
+
 def plan_program(cell: Cell, rid: str) -> Plan:
     """Plan robot ``rid``'s whole program (see module docstring)."""
-    obj = cell.get(rid)
-    entry = ROBOTS[obj.params["model"]]
-    grip = G.of_robot(obj.params)
-    kin = kinematics(cell, rid)
-    home = np.array(entry.home, float)
-    prog = P.program_of(cell, rid) or P.empty_program()
-    speed = float(np.clip(P.settings(prog)["speed"], 0.05, 1.0))
-    q = start_q(cell, rid)
-    times, qs = [0.0], [q.copy()]
-    plan = Plan(rid)
-    holding = None                                  # part id the plan expects to carry
-    carry = None                                    # (part, part pose in the tool frame)
+    return _Planner(cell, rid).run()
 
-    def append(samples: np.ndarray) -> None:
+
+class _Planner:
+    """Walks a program, appending trajectory samples; one instance per plan."""
+
+    def __init__(self, cell: Cell, rid: str):
+        self.cell, self.rid = cell, rid
+        obj = cell.get(rid)
+        self.entry = ROBOTS[obj.params["model"]]
+        self.grip = G.of_robot(obj.params)
+        self.kin = kinematics(cell, rid)
+        self.home = np.array(self.entry.home, float)
+        self.prog = P.program_of(cell, rid) or P.empty_program()
+        self.speed = float(np.clip(P.settings(self.prog)["speed"], 0.05, 1.0))
+        self.q = start_q(cell, rid)
+        self.times, self.qs = [0.0], [self.q.copy()]
+        self.plan = Plan(rid)
+        self.holding = None                       # part id the plan expects to carry
+        self.carry = None                         # (part, part pose in the tool frame)
+        self._lin_cache: dict = {}
+
+    # ---- samples ------------------------------------------------------------------
+    def append(self, samples: np.ndarray) -> None:
         for row in samples:
-            times.append(times[-1] + DT)
-            qs.append(row.copy())
+            self.times.append(self.times[-1] + DT)
+            self.qs.append(row.copy())
 
-    def dwell(seconds: float) -> None:
-        append(np.repeat(qs[-1][None, :], max(1, math.ceil(seconds / DT)), axis=0))
+    def dwell(self, seconds: float) -> None:
+        self.append(np.repeat(self.qs[-1][None, :], max(1, math.ceil(seconds / DT)), axis=0))
 
-    for step in prog.get("steps", []):
-        sp = StepPlan(step["id"], step["type"], t0=times[-1])
-        plan.steps.append(sp)
-        if step["type"] == "wait":
-            dwell(max(0.0, float(step.get("seconds", 1.0))))
-            sp.t1 = times[-1]
-            continue
-        try:
-            T = P.step_world(cell, step)
-        except KeyError as e:
-            sp.level, sp.reason, sp.t1 = BAD, str(e.args[0]), times[-1]
-            continue
-        sp.T = T
-        sspeed = speed * float(np.clip(step.get("speed", 1.0), 0.05, 1.0))
-        if step.get("motion") == "linear":
-            r = _precheck(cell, rid, kin, T)
+    @property
+    def now(self) -> float:
+        return self.times[-1]
+
+    # ---- one motion -----------------------------------------------------------------
+    def motion(self, T: np.ndarray, motion: str, kind: str, sspeed: float,
+               seed=None) -> tuple[np.ndarray | None, str, str]:
+        """Plan (don't append) a move to tool pose T: (samples, level, reason).
+        ``kind`` pick / place slows the last few cm. ``seed`` = joints of a similar pose
+        (a free move then keeps that posture, and its IK converges at once)."""
+        kin, q = self.kin, self.q
+        if motion == "linear":
+            key = ("lin", self.rid, kind, round(sspeed, 4), *np.round(q, 5), *np.round(T[:3].ravel(), 5))
+            if key in self._lin_cache:                 # palletizing repeats the same pick / lift
+                seg, lv, rs = self._lin_cache[key]
+                return (None if seg is None else seg.copy()), lv, rs
+            out = self._linear(T, kind, sspeed)
+            self._lin_cache[key] = out
+            return out
+        r = reach_check(self.cell, self.rid, T, prefer=q if seed is None else seed)
+        if not r.ok:
+            return None, BAD, r.reason
+        return _joint_segment(kin, q, r.q, sspeed), r.level, r.reason if r.level != OK else ""
+
+    def _linear(self, T: np.ndarray, kind: str, sspeed: float) -> tuple[np.ndarray | None, str, str]:
+        kin, q = self.kin, self.q
+        if True:
+            r = _precheck(self.cell, self.rid, kin, T)
             if r is not None:
-                sp.level, sp.reason, sp.t1 = BAD, r.reason, times[-1]
-                continue
+                return None, BAD, r.reason
             v = LINEAR_SPEED * sspeed
             T0 = kin.forward(q)
-            if step["type"] in ("pick", "place") and np.linalg.norm(T[:3, 3] - T0[:3, 3]) > SLOW_ZONE + 0.02:
+            if kind in ("pick", "place") and np.linalg.norm(T[:3, 3] - T0[:3, 3]) > SLOW_ZONE + 0.02:
                 T_pre = T.copy()
                 T_pre[:3, 3] -= T[:3, 2] * SLOW_ZONE          # back off along the tool axis
-                seg, why = _linear_segment(kin, q, T0, T_pre, v, home)
+                seg, why = _linear_segment(kin, q, T0, T_pre, v, self.home)
                 if seg is not None:
-                    seg2, why = _linear_segment(kin, seg[-1], T_pre, T, min(v, APPROACH_SPEED), home)
+                    seg2, why = _linear_segment(kin, seg[-1], T_pre, T, min(v, APPROACH_SPEED), self.home)
                     seg = None if seg2 is None else np.vstack([seg, seg2])
             else:
-                if step["type"] in ("pick", "place"):
+                if kind in ("pick", "place"):
                     v = min(v, APPROACH_SPEED)
-                seg, why = _linear_segment(kin, q, T0, T, v, home)
+                seg, why = _linear_segment(kin, q, T0, T, v, self.home)
             if seg is None:
-                sp.level, sp.reason, sp.t1 = BAD, why, times[-1]
-                continue
-            r = _assess(kin, seg[-1], T, entry.reach_m)
-            sp.level, sp.reason = r.level, r.reason if r.level != OK else ""
+                return None, BAD, why
+            r = _assess(kin, seg[-1], T, self.entry.reach_m)
+            level, reason = r.level, r.reason if r.level != OK else ""
             _, hit = singularity.first_singularity(kin, seg, _WARN_LIMITS, stride=4)
-            if hit is not None and sp.level == OK:
-                sp.level, sp.reason = WARN, f"Passes close to a singularity — {_plain_sing(hit)}"
-        else:
-            r = reach_check(cell, rid, T, prefer=q)
-            if not r.ok:
-                sp.level, sp.reason, sp.t1 = BAD, r.reason, times[-1]
+            if hit is not None and level == OK:
+                level, reason = WARN, f"Passes close to a singularity — {_plain_sing(hit)}"
+            return seg, level, reason
+
+    def go(self, seg: np.ndarray) -> None:
+        self.append(seg)
+        self.q = seg[-1].copy()
+
+    def carried_hit(self, seg: np.ndarray, extra=()):
+        if self.carry is None:
+            return None
+        return _carried_hit(self.cell, self.kin, self.carry, seg, extra=extra)
+
+    # ---- the program -------------------------------------------------------------------
+    def run(self) -> Plan:
+        from . import conveyor
+        cell, plan = self.cell, self.plan
+        for step in self.prog.get("steps", []):
+            sp = StepPlan(step["id"], step["type"], t0=self.now)
+            plan.steps.append(sp)
+            if step["type"] == "wait":
+                self.dwell(max(0.0, float(step.get("seconds", 1.0))))
+                sp.t1 = self.now
                 continue
-            seg = _joint_segment(kin, q, r.q, sspeed)
-            sp.level, sp.reason = r.level, r.reason if r.level != OK else ""
-        append(seg)
-        q = seg[-1].copy()
-        sp.q = q.copy()
-        if carry is not None and sp.level == OK:
-            hit = _carried_hit(cell, kin, carry, seg)
-            if hit is not None:
-                sp.level, sp.reason = WARN, (f"{carry[0].name} would hit {hit.name} on the way — raise the "
-                                             f"approach, or move {hit.name}")
+            if step["type"] == "palletize":
+                self.palletize(step, sp)
+                sp.t1 = self.now
+                continue
+            try:
+                T = P.step_world(cell, step)
+            except KeyError as e:
+                sp.level, sp.reason, sp.t1 = BAD, str(e.args[0]), self.now
+                continue
+            sp.T = T
+            sspeed = self.speed * float(np.clip(step.get("speed", 1.0), 0.05, 1.0))
+            if step["type"] == "pick" and conveyor.is_conveyor(cell.objects.get(step.get("ref") or "")):
+                plan.events.append((self.now, "need", step["id"], step["ref"]))     # wait for the photo-eye
+            seg, sp.level, sp.reason = self.motion(T, step.get("motion", "joint"), step["type"], sspeed)
+            if seg is None:
+                sp.t1 = self.now
+                continue
+            self.go(seg)
+            sp.q = self.q.copy()
+            if sp.level == OK:
+                hit = self.carried_hit(seg)
+                if hit is not None:
+                    sp.level, sp.reason = WARN, (f"{self.carry[0].name} would hit {hit.name} on the way — raise "
+                                                 f"the approach, or move {hit.name}")
+            if step["type"] == "pick":
+                self.pick_checks(T, sp)
+                plan.events.append((self.now, "grip", step["id"], None))
+                self.dwell(GRIP_DWELL)
+                plan.picks += 1
+            elif step["type"] == "place":
+                if self.holding is None and sp.level == OK:
+                    sp.level, sp.reason = WARN, "Nothing in the gripper — add a Pick before this"
+                self.holding = self.carry = None
+                plan.events.append((self.now, "release", step["id"], None))
+                self.dwell(GRIP_DWELL)
+            sp.t1 = self.now
+        plan.times, plan.q = np.array(self.times), np.array(self.qs)
+        return plan
 
-        if step["type"] == "pick":
-            part = _part_at(cell, T, grip)
-            total = grip.mass + float(part.params.get("mass", 0)) if part is not None else 0.0
-            why = G.cant_grip(grip, part, tool_y_in_part(part, T)) if part is not None else None
-            if part is None:
-                sp.level, sp.reason = WARN, ("Nothing to grip here — put the tool on top of a part"
-                                             if grip.type != "jaw" else
-                                             "Nothing to grip here — put the fingers around a part")
-            elif not part.params.get("dynamic", True):
-                sp.level, sp.reason = WARN, f"{part.name} has physics off, so it can't be picked"
-            elif why:
-                sp.level, sp.reason = WARN, why
-                part = None
-            elif total > entry.payload_kg:
-                sp.level, sp.reason = WARN, (f"{part.name} ({part.params['mass']:g} kg) + the {grip.title} "
-                                             f"({grip.mass:g} kg) = {total:g} kg — more than the "
-                                             f"{entry.model}'s {entry.payload_kg:g} kg payload")
-            elif G.overweight(grip, part):
-                sp.level, sp.reason = WARN, G.overweight(grip, part)
-            holding = part.id if part is not None else None
-            carry = (part, np.linalg.inv(kin.forward(q)) @ P.object_frame(part)) if part is not None else None
-            plan.events.append((times[-1], "grip", step["id"]))
-            dwell(GRIP_DWELL)
-            plan.picks += 1
-        elif step["type"] == "place":
-            if holding is None and sp.level == OK:
-                sp.level, sp.reason = WARN, "Nothing in the gripper — add a Pick before this"
-            holding = carry = None
-            plan.events.append((times[-1], "release", step["id"]))
-            dwell(GRIP_DWELL)
-        sp.t1 = times[-1]
+    def pick_checks(self, T: np.ndarray, sp: StepPlan) -> None:
+        grip, entry = self.grip, self.entry
+        part = _part_at(self.cell, T, grip)
+        total = grip.mass + float(part.params.get("mass", 0)) if part is not None else 0.0
+        why = G.cant_grip(grip, part, tool_y_in_part(part, T)) if part is not None else None
+        if part is None:
+            sp.level, sp.reason = WARN, ("Nothing to grip here — put the tool on top of a part"
+                                         if grip.type != "jaw" else
+                                         "Nothing to grip here — put the fingers around a part")
+        elif not part.params.get("dynamic", True):
+            sp.level, sp.reason = WARN, f"{part.name} has physics off, so it can't be picked"
+        elif why:
+            sp.level, sp.reason = WARN, why
+            part = None
+        elif total > entry.payload_kg:
+            sp.level, sp.reason = WARN, (f"{part.name} ({part.params['mass']:g} kg) + the {grip.title} "
+                                         f"({grip.mass:g} kg) = {total:g} kg — more than the "
+                                         f"{entry.model}'s {entry.payload_kg:g} kg payload")
+        elif G.overweight(grip, part):
+            sp.level, sp.reason = WARN, G.overweight(grip, part)
+        self.holding = part.id if part is not None else None
+        self.carry = (part, np.linalg.inv(self.kin.forward(self.q)) @ P.object_frame(part)) if part is not None \
+            else None
 
-    plan.times, plan.q = np.array(times), np.array(qs)
-    return plan
+    # ---- palletize ----------------------------------------------------------------------
+    def palletize(self, step: dict, sp: StepPlan) -> None:
+        """One card, the whole pallet: for every box — move above the conveyor's end, wait
+        for the photo-eye, pick, lift, move above the box's spot (to its open side), slide
+        it in, release, retract. A box the robot can't do is skipped with the reason."""
+        from . import conveyor
+        cell, grip, kin = self.cell, self.grip, self.kin
+        try:
+            src, pal = cell.get(step["source"]), cell.get(step["pallet"])
+        except KeyError as e:
+            sp.level, sp.reason = BAD, str(e.args[0])
+            return
+        part = conveyor.next_part(src)
+        if part is None:
+            sp.level, sp.reason = BAD, f"{src.name} has nothing to bring — drop a part on it"
+            return
+        why = G.cant_grip(grip, part)
+        if why:
+            sp.level, sp.reason = BAD, why
+            return
+        T_pal = P.object_frame(pal)
+        rob = np.linalg.inv(T_pal) @ np.append(cell.get(self.rid).pose.pos, 1.0)
+        try:
+            st = conveyor.boxes_of(cell, step, (float(rob[0]), float(rob[1])))
+        except ValueError as e:
+            sp.level, sp.reason = BAD, str(e.args[0])
+            return
+        if not st.boxes:
+            sp.level, sp.reason = BAD, "No box fits on the pallet with this pattern"
+            return
+        mass = float(part.params.get("mass", 0))
+        level, reason = OK, ""
+        if grip.mass + mass > self.entry.payload_kg:
+            level, reason = WARN, (f"Each {part.name.split(' from ')[0]} ({mass:g} kg) + the {grip.title} "
+                                   f"({grip.mass:g} kg) = {grip.mass + mass:g} kg — more than the "
+                                   f"{self.entry.model}'s {self.entry.payload_kg:g} kg payload")
+        elif G.overweight(grip, part):
+            level, reason = WARN, G.overweight(grip, part)
+        sspeed = self.speed * float(np.clip(step.get("speed", 1.0), 0.05, 1.0))
+        Gf = G.grasp_frame(grip, part)                       # part frame -> tool
+        T_pick_part = conveyor.pick_world(src)
+        T_pick = T_pick_part @ Gf
+        h, gz = float(part.params["size"][2]), float(Gf[2, 3])
+        from . import snapping
+        half = snapping.half_extents(part.kind, part.params)
+        yaw_pick = math.atan2(T_pick_part[1, 0], T_pick_part[0, 0])
+        lift = obstacle_top(cell, T_pick_part[:3, 3], half, yaw_pick) + CLEARANCE + gz   # clear the queue
+        pal_top = float(T_pal[2, 3]) + float(pal.params["size"][2])
+        app = max(float(P.settings(self.prog)["approach"]), 0.03)
+        tuck = 0.03
+        rel = np.linalg.inv(T_pick) @ T_pick_part             # carried part in the tool frame
+        placed = []                                           # solids for the carried-part check
+        seeds: dict[int, np.ndarray] = {}                     # move index -> joints last box (same posture)
+        for bx in st.boxes:
+            bp = BoxPlan(bx.index, bx.layer, t0=self.now)
+            sp.boxes.append(bp)
+            # the box's frame on the pallet; of the two ways round, the one needing less wrist turn
+            cands = []
+            for extra in (0.0, math.pi):
+                L = P.pose_matrix([bx.x, bx.y, float(pal.params["size"][2]) + bx.z], [0, 0, bx.yaw + extra])
+                Tp = T_pal @ L
+                turn = abs(math.remainder(math.atan2((Tp @ Gf)[1, 0], (Tp @ Gf)[0, 0])
+                                          - math.atan2(T_pick[1, 0], T_pick[0, 0]), 2 * math.pi))
+                cands.append((turn, Tp))
+            T_part = min(cands, key=lambda c: c[0])[1]
+            bp.T_part = T_part
+            T_place = T_part @ Gf
+            T_place[2, 3] += 0.002
+            d = T_pal[:3, :3] @ np.array([bx.tuck[0], bx.tuck[1], 0.0])
+            T_pre = T_place.copy()
+            T_pre[:3, 3] += d * tuck + np.array([0, 0, tuck if np.any(d) else 0.0])
+            travel = max(T_pick[2, 3] + app, lift, pal_top + (bx.layer + 1) * h + CLEARANCE + gz,
+                         T_pre[2, 3] + app)
+            above_pick, above_place = T_pick.copy(), T_pre.copy()
+            above_pick[2, 3] = above_place[2, 3] = travel
+            plan_moves = [("move", "joint", above_pick), ("pick", "linear", T_pick), ("move", "linear", above_pick),
+                          ("move", "joint", above_place)]
+            if np.any(d):
+                plan_moves.append(("move", "linear", T_pre))
+            plan_moves += [("place", "linear", T_place), ("move", "linear", above_place)]
+            # dry run: every waypoint reachable? (the arm must not stop holding a box)
+            q_save, n_save = self.q.copy(), len(self.times)
+            segs = []
+            for k, (kind, mot, T) in enumerate(plan_moves):
+                seed = seeds.get(k if k < 4 else k - len(plan_moves)) if mot == "joint" else None
+                seg, lv, rs = self.motion(T, mot, kind, sspeed, seed)
+                if seg is None:
+                    bp.level, bp.reason = BAD, rs
+                    break
+                if _RANK[lv] > _RANK[bp.level]:
+                    bp.level, bp.reason = lv, rs
+                segs.append(seg)
+                self.q = seg[-1].copy()
+            self.q = q_save
+            del self.times[n_save:], self.qs[n_save:]
+            if bp.level == BAD:
+                bp.t1 = self.now
+                continue
+            for k, ((kind, mot, T), seg) in enumerate(zip(plan_moves, segs)):
+                if mot == "joint":
+                    seeds[k if k < 4 else k - len(plan_moves)] = seg[-1].copy()
+                if kind == "pick":
+                    self.plan.events.append((self.now, "need", step["id"], src.id))
+                self.go(seg)
+                bp.moves.append((kind, mot, T, self.q.copy()))
+                if self.carry is not None and bp.level == OK:
+                    hit = self.carried_hit(seg, placed)
+                    if hit is not None:
+                        bp.level, bp.reason = WARN, f"The box would hit {hit.name} on the way — raise the approach"
+                if kind == "pick":
+                    self.plan.events.append((self.now, "grip", step["id"], bx.index))
+                    self.carry = (part, rel)
+                    self.dwell(GRIP_DWELL)
+                    self.plan.picks += 1
+                elif kind == "place":
+                    self.plan.events.append((self.now, "release", step["id"], bx.index))
+                    self.carry = None
+                    self.dwell(GRIP_DWELL)
+            hx, hy = (float(v) / 2 for v in part.params["size"][:2])
+            yaw = math.atan2(T_part[1, 0], T_part[0, 0])
+            z0 = float(T_part[2, 3])
+            placed.append((_Named(f"box {bx.index + 1}"), T_part[:2, 3].copy(), (hx, hy), yaw, z0, z0 + h))
+            bp.t1 = self.now
+        bad = [b for b in sp.boxes if b.level == BAD]
+        warn = [b for b in sp.boxes if b.level == WARN]
+        if bad:
+            sp.level, sp.reason = (BAD if len(bad) == len(sp.boxes) else WARN), \
+                (f"{len(bad)} of {len(sp.boxes)} boxes can't be placed — {bad[0].title}: {bad[0].reason}")
+        elif warn:
+            sp.level, sp.reason = WARN, f"{warn[0].title}: {warn[0].reason}"
+        if _RANK[level] > _RANK[sp.level]:
+            sp.level, sp.reason = level, reason
 
 
 # --------------------------------------------------------------------------- obstacles
@@ -486,7 +768,23 @@ def _solids(cell: Cell, exclude=frozenset()) -> list[tuple]:
         z0 = float(o.pose.pos[2])
         out.append((o, np.array(o.pose.pos[:2], float), (hx, hy), float(o.pose.rpy[2]), z0,
                     z0 + snapping.height(o.kind, o.params)))
+        if o.kind == "conveyor" and o.params.get("feed") and o.id not in exclude:
+            out.append(_queue_solid(o))
     return out
+
+
+def _queue_solid(conv) -> tuple:
+    """The parts waiting on a conveyor behind the one at its end stop, as one block."""
+    from . import conveyor
+    fd = conveyor.feed(conv)
+    along, across, h = conveyor.dims_on_belt(fd)
+    L, W, H = (float(v) for v in conv.params["size"])
+    x1 = conveyor.pick_local(conv)[0][0] - along / 2 - conveyor.ACCUM + 0.01      # back of the waiting part
+    x0 = -L / 2
+    T = P.object_frame(conv)
+    c = T @ np.array([(x0 + x1) / 2, 0.0, 0.0, 1.0])
+    yaw = math.atan2(T[1, 0], T[0, 0])
+    return (_Named(f"the parts waiting on {conv.name}"), c[:2], ((x1 - x0) / 2, W / 2), yaw, 0.0, H + h)
 
 
 def _rect_overlap(c1, h1, yaw1, c2, h2, yaw2, shrink: float) -> bool:
@@ -523,8 +821,13 @@ def pick_place_steps(cell: Cell, rid: str, part_id: str, target: str | None, xy=
     target (default: its centre); ``place_yaw`` = part yaw on the target (rad,
     relative to it; default: whichever of 0/180° needs the least wrist turn).
     ``half`` = "pick" / "place" returns only the first / last three cards."""
-    from . import parts, snapping
+    from . import conveyor, parts, snapping
     part = cell.get(part_id)
+    conv = None
+    if conveyor.is_conveyor(part):            # "the next part this conveyor brings", waiting at its end stop
+        conv, part = part, conveyor.next_part(part)
+        if part is None:
+            raise ValueError(f"{conv.name} has nothing to bring — drop a part on it first")
     if not parts.is_part(part):
         raise ValueError(f"{part.name} isn't a part — pick a carton, bottle, tray, sack or CAD part")
     grip = G.of_robot(cell.get(rid).params)
@@ -542,7 +845,8 @@ def pick_place_steps(cell: Cell, rid: str, part_id: str, target: str | None, xy=
     # move to the target and the retract all happen at this one height, so the
     # free move between them never drags the part across a neighbour.
     pz0 = float(part.pose.pos[2])
-    others = {part_id, *snapping.riders(cell, part_id)}
+    # what the lift must clear around the part (on a conveyor: the parts queued behind it)
+    others = {*snapping.riders(cell, part_id)} | (set() if conv is not None else {part_id})
     near = obstacle_top(cell, part.pose.pos, half_xy, float(part.pose.rpy[2]), others)
     travel = max(pz0 + gz + app, near + CLEARANCE + gz)
     pick_rpy = [math.pi, 0.0, gyaw]                        # down, aligned with the part
@@ -551,10 +855,17 @@ def pick_place_steps(cell: Cell, rid: str, part_id: str, target: str | None, xy=
 
     def picking(z_world: float) -> list[dict]:
         lz = z_world - pz0
-        return [mk("move", "", title=f"Move above {pname}", ref=part_id, pos=[gx, gy, lz], rpy=pick_rpy,
-                   motion="joint"),
-                mk("pick", "", title=f"Pick {pname}", ref=part_id, pos=[gx, gy, gz], rpy=pick_rpy),
-                mk("move", "", title="Lift", ref=part_id, pos=[gx, gy, lz], rpy=pick_rpy, motion="linear")]
+        out = [mk("move", "", title=f"Move above {pname}", ref=part_id, pos=[gx, gy, lz], rpy=pick_rpy,
+                  motion="joint"),
+               mk("pick", "", title=f"Pick {pname}", ref=part_id, pos=[gx, gy, gz], rpy=pick_rpy),
+               mk("move", "", title="Lift", ref=part_id, pos=[gx, gy, lz], rpy=pick_rpy, motion="linear")]
+        if conv is not None:                  # tie them to the conveyor (the part comes and goes)
+            Tp = np.linalg.inv(P.object_frame(conv)) @ P.object_frame(part)
+            for st in out:
+                L = Tp @ P.pose_matrix(st["pos"], st["rpy"])
+                st["pos"], st["rpy"] = [float(v) for v in L[:3, 3]], P.matrix_rpy(L[:3, :3])
+            out[1]["title"] = f"Pick {pname}"
+        return out
     if half == "pick":
         return picking(travel)
 
@@ -708,16 +1019,17 @@ def to_urscript(cell: Cell, rid: str, plan: Plan | None = None) -> str:
         if s["type"] == "wait":
             L += [f"  # {title}", f"  sleep({float(s.get('seconds', 1.0)):g})"]
             continue
+        if s["type"] == "palletize":
+            L += _urscript_palletize(cell, rid, s, sp, title, grip, on_txt, off_txt, to_base, speed, f)
+            continue
         if sp.level == BAD or sp.q is None:
             L.append(f"  # SKIPPED (can't be done: {sp.reason}) — {title}")
             continue
         L.append(f"  # {title}")
         k = float(np.clip(s.get("speed", 1.0), 0.05, 1.0))
         if s.get("motion") == "linear":
-            v = LINEAR_SPEED * speed * k
-            if s["type"] in ("pick", "place"):
-                v = min(v, APPROACH_SPEED)
-            L.append(f"  movel(p{f(matrix_to_pose(to_base @ sp.T))}, a={LINEAR_ACCEL:g}, v={v:.3f})")
+            T_prev = kin.forward(plan.at(sp.t0)[0])
+            L += _movel(T_prev, sp.T, s["type"], LINEAR_SPEED * speed * k, to_base, f)
         else:
             L.append(f"  movej({f(sp.q)}, a={aj:.3f}, v={vj * k:.3f})")
         if s["type"] == "pick":
@@ -730,3 +1042,51 @@ def to_urscript(cell: Cell, rid: str, plan: Plan | None = None) -> str:
                   f"  set_payload({grip.mass:g})"]
     L += ["end", "", "cellsim_program()", ""]
     return "\n".join(L)
+
+
+def _urscript_palletize(cell, rid, s, sp, title, grip, on_txt, off_txt, to_base, speed, f) -> list[str]:
+    """A Palletize card, written out box by box (the real controller has no 'palletize')."""
+    from . import conveyor
+    src = cell.objects.get(s.get("source") or "")
+    fd = conveyor.feed(src) if src else None
+    mass = float(fd["params"].get("mass", 0)) if fd else 0.0
+    kin = kinematics(cell, rid)
+    vj, aj = max(kin.model.qd_max) * speed, JOINT_ACCEL * speed
+    out = [f"  # {title} — {P.step_subtitle(cell, s)}",
+           f"  # The photo-eye at the end of {src.name if src else 'the conveyor'} is on standard digital in 0."]
+    if sp.level == BAD and not sp.boxes:
+        return [f"  # SKIPPED (can't be done: {sp.reason}) — {title}"]
+    k = float(np.clip(s.get("speed", 1.0), 0.05, 1.0))
+    for b in sp.boxes:
+        if b.level == BAD:
+            out.append(f"  # SKIPPED {b.title} (can't be done: {b.reason})")
+            continue
+        out.append(f"  # {b.title}")
+        T_prev = None
+        for kind, mot, T, q in b.moves:
+            if kind == "pick":
+                out += ["  while not get_standard_digital_in(0):   # wait for the next part", "    sync()", "  end"]
+            if mot == "linear":
+                out += _movel(T_prev if T_prev is not None else T, T, kind, LINEAR_SPEED * speed * k, to_base, f)
+            else:
+                out.append(f"  movej({f(q)}, a={aj:.3f}, v={vj * k:.3f})")
+            if kind == "pick":
+                out += [f"  set_standard_digital_out(0, True)   # {grip.title}: {on_txt}", f"  sleep({GRIP_DWELL:g})",
+                        f"  set_payload({grip.mass + mass:g})"]
+            elif kind == "place":
+                out += [f"  set_standard_digital_out(0, False)  # {grip.title}: {off_txt}",
+                        f"  sleep({GRIP_DWELL:g})", f"  set_payload({grip.mass:g})"]
+            T_prev = T
+    return out
+
+
+def _movel(T_prev, T, kind: str, v: float, to_base, f) -> list[str]:
+    """movel(s) to T — a pick / place slows down for its last SLOW_ZONE, as in the simulation."""
+    if kind in ("pick", "place") and np.linalg.norm(T[:3, 3] - T_prev[:3, 3]) > SLOW_ZONE + 0.02:
+        T_pre = T.copy()
+        T_pre[:3, 3] -= T[:3, 2] * SLOW_ZONE
+        return [f"  movel(p{f(matrix_to_pose(to_base @ T_pre))}, a={LINEAR_ACCEL:g}, v={v:.3f})",
+                f"  movel(p{f(matrix_to_pose(to_base @ T))}, a={LINEAR_ACCEL:g}, v={min(v, APPROACH_SPEED):.3f})"]
+    if kind in ("pick", "place"):
+        v = min(v, APPROACH_SPEED)
+    return [f"  movel(p{f(matrix_to_pose(to_base @ T))}, a={LINEAR_ACCEL:g}, v={v:.3f})"]

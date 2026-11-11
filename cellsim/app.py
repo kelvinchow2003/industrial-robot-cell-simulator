@@ -142,6 +142,8 @@ class MainWindow(QMainWindow):
         self._build_overlays()
 
         self.program_panel.pick_place.connect(lambda: self.program_view.start_flow("pickplace"))
+        self.program_panel.palletize.connect(lambda: self.open_palletize())
+        self.program_inspector.palletize_requested.connect(self.open_palletize)
         self.program_panel.block_requested.connect(self._on_block)
         self.strip.block_requested.connect(self._on_block)
         self.runbar.play_toggled.connect(self._toggle_play)
@@ -157,6 +159,7 @@ class MainWindow(QMainWindow):
         self.inspector.status.connect(self._hint)
         self.inspector.selection_request.connect(self.viewport.set_selected)
         self.inspector.gripper_import_requested.connect(self.import_gripper)
+        self.inspector.palletize_requested.connect(self.open_palletize)
         self.viewport.gripper_mounted.connect(self.inspector.show_object)
         session.on_changed(self._on_session_changed)
 
@@ -394,6 +397,8 @@ class MainWindow(QMainWindow):
             self.program_view.add_waypoint(index)
         elif kind in ("pick", "place"):
             self.program_view.start_flow(kind, index)
+        elif kind == "palletize":
+            self.open_palletize()
         elif kind == "wait":
             try:
                 res = self.session.stack.run("add_step", {"robot": rid, "type": "wait", "seconds": 1.0,
@@ -438,6 +443,41 @@ class MainWindow(QMainWindow):
                    f"{dlg.entry['collision_note'].split(' (')[0]}) — it's in the library too")
         return key
 
+    def open_palletize(self, pallet: str = "", step: str = "") -> str | None:
+        """The palletizing wizard for a pallet (default: the selected one, else the only one), or to
+        change an existing Palletize card. Returns the card's step id when it was written."""
+        from .ui.pallet_dialog import PalletDialog
+        cell = self.session.cell
+        if not pallet:
+            sel = cell.objects.get(self.viewport.selected or "")
+            pals = [o for o in cell.objects.values() if o.kind == "pallet"]
+            pallet = sel.id if sel is not None and sel.kind == "pallet" else pals[0].id if len(pals) == 1 else ""
+            if not pallet:
+                self._hint("Select the pallet to stack on first" if pals else
+                           "Add a pallet (and a conveyor with cartons) in Build mode first")
+                return None
+        if not cell.robots():
+            self._hint("Add a robot first")
+            return None
+        dlg = PalletDialog(self.session, pallet, step, self.pstate.robot, self)
+        if dlg.exec() != PalletDialog.DialogCode.Accepted or dlg.result_ is None:
+            return None
+        res = dlg.result_
+        self.pstate.set_robot(res["robot"])
+        self.pstate.set_step(res["step"])
+        if self.mode != "Program":
+            self.set_mode("Program")
+        plan = self.session.plan(res["robot"])
+        sp = plan.step(res["step"]) if plan else None
+        msg = (f"{'Updated' if step else 'Wrote'} the Palletize card: {res['boxes']} boxes in {res['layers']} layers"
+               + (f" · cycle {plan.duration:.0f} s" if plan else ""))
+        if sp is not None and sp.level != "ok":
+            msg += f"  ·  ⚠ {sp.reason}"
+        else:
+            msg += "  ·  press ▶ in Run mode to watch it"
+        self._hint(msg)
+        return res["step"]
+
     def import_gripper(self, robot: str | None = None, path: str | None = None) -> str | None:
         """Custom gripper wizard; the gripper becomes a library tile and is mounted on
         ``robot`` (the one whose Inspector opened it). Returns the gripper key."""
@@ -480,6 +520,10 @@ class MainWindow(QMainWindow):
             self._hint(f"Mounted {res['title']} on {cell.get(rid).name}  ·  Ctrl+Z to undo"
                        + ("  ·  ⚠ " + "; ".join(res["warnings"]) if res.get("warnings") else ""))
             return
+        from .sim import parts
+        if sel is not None and sel.kind == "conveyor" and item.kind in parts.PART_KINDS:
+            self._set_feed(sel.id, key)
+            return
         args: dict = {"item": key}
         if sel is not None and sel.kind in snapping.SUPPORT_KINDS and (item.kind != "robot" or sel.kind == "pedestal"):
             args["on"] = sel.id
@@ -494,6 +538,19 @@ class MainWindow(QMainWindow):
             return
         self.viewport.set_selected(res["id"])
         self._hint(f"Added {res['name']}" + (f" on {sel.name}" if "on" in args else "") + "  ·  Ctrl+Z to undo")
+
+    def _set_feed(self, conv: str, key: str) -> None:
+        """A part tile dropped on (or double-clicked onto) a conveyor: it now brings that part."""
+        from .sim.library import ITEMS_BY_KEY
+        try:
+            self.session.stack.run("set_params", {"id": conv, "params": {"feed": key}})
+        except CommandError as e:
+            self._hint(str(e))
+            return
+        self.viewport.set_selected(conv)
+        self.inspector.show_object(conv)
+        self._hint(f"{self.session.cell.get(conv).name} now brings {ITEMS_BY_KEY[key].title.lower()}s  ·  "
+                   "a photo-eye at its end tells the robot when one is there")
 
     # ------------------------------------------------------------------ files
     def _confirm_discard(self) -> bool:
@@ -1005,6 +1062,94 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
                                            "dropped": rep["dropped_parts"]}
         s.reset()
 
+    def step_palletizing():
+        """Phase 5: a new cell — conveyor tile dropped on the floor, a small-box tile dropped on
+        the belt (it now brings those), the palletizing wizard (interlock, a box turned in the
+        layer editor, then back to interlock, 2 layers), the card + ghost stack in Program mode,
+        the belt and the stack mid-run, and the finished pallet with the report."""
+        from .ui.pallet_dialog import PalletDialog
+        st5: dict = {}
+        stats["palletizing"] = st5
+        win.set_mode("Build")
+        run = s.stack.run
+        run("new_cell", {"name": "Palletizing demo"})
+        ped = run("add_object", {"item": "pedestal"})["id"]
+        rid = run("add_object", {"item": "ur20", "on": ped})["id"]
+        run("mount_gripper", {"robot": rid, "gripper": "vacuum_quad"})
+        pal = run("add_object", {"item": "eur_pallet", "pos": [0.0, -0.85, 0.0]})["id"]
+        vp.cam.lookat[:] = [-0.6, 0.85, 0.0]                       # look down on the spot (nothing in between)
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 4.5, 120, -70
+        vp.repaint()
+        x, y = vp.world_to_widget([-0.6, 0.85, 0.0])               # drag the conveyor tile onto the floor
+        vp.preview_drop("conveyor_empty", x, y)
+        conv = vp.commit_drop()
+        st5["conveyor_dropped"] = conv
+        c = s.cell.get(conv)
+        st5["conveyor_at_mm"] = [round(v * 1000) for v in c.pose.pos]
+        vp.repaint()                                               # the model was rebuilt: fresh camera
+        x, y = vp.world_to_widget([c.pose.pos[0], c.pose.pos[1], c.params["size"][2]])
+        vp.preview_drop("carton", x, y)                           # a carton tile onto the belt
+        vp.repaint()
+        shot("22_feed_drop_preview.png")
+        vp.commit_drop()
+        st5["feed"] = (s.cell.get(conv).params.get("feed") or {}).get("item")
+        st5["hint_after_feed"] = win.hint_lbl.text()
+        vp.set_selected(conv)
+        vp.repaint()
+        shot("23_conveyor_inspector.png")
+        # the wizard
+        dlg = PalletDialog(s, pal, "", rid, win)
+        dlg.resize(1080, 640)
+        dlg.show()
+        QApplication.processEvents()
+        st5["pattern_counts"] = {k: b.text() for k, b in dlg._pat_btn.items()}
+        dlg.editor.sel = 3
+        dlg.editor.rotate()                                        # turn a box: the pattern becomes custom
+        QApplication.processEvents()
+        st5["after_turn"] = {"pattern": dlg.spec["pattern"], "warning": dlg.warn.text()[:160]}
+        dlg.grab().save(str(out / "24_pallet_wizard_custom.png"))
+        dlg._set_pattern("interlock")
+        dlg.layers.setValue(2)
+        dlg._fields_changed()
+        QApplication.processEvents()
+        dlg.grab().save(str(out / "25_pallet_wizard.png"))
+        st5["summary"] = dlg.summary.text()
+        dlg._accept()
+        res = dlg.result_
+        st5["card"] = {k: res[k] for k in ("step", "boxes", "boxes_per_layer", "stack_height_mm")}
+        win.pstate.set_robot(rid)
+        win.pstate.set_step(res["step"])
+        win.set_mode("Program")
+        vp.frame()
+        vp.repaint()
+        shot("26_palletize_program.png")
+        plan = s.plan(rid)
+        st5["plan"] = {"level": plan.level, "cycle_s": round(plan.duration, 1),
+                       "boxes": len(plan.steps[0].boxes)}
+        # run: watch it mid-way (also: how fast the physics runs with the stack building up)
+        win.set_mode("Run")
+        s.start_run()
+        t0 = time.perf_counter()
+        s.engine.step(40.0, control=s.runner)
+        st5["realtime_factor"] = round(40.0 / (time.perf_counter() - t0), 2)
+        s.playing = False
+        win.runbar.refresh()
+        vp.repaint()
+        shot("27_palletize_running.png")
+        while not s.runner.done and s.runner.t < 400:
+            s.engine.step(5.0, control=s.runner)
+        s.engine.step(1.0, control=s.runner)
+        rep = s.report()
+        p0 = rep["pallets"][0]
+        st5["run"] = {k: p0.get(k) for k in ("boxes_planned", "boxes_placed", "boxes_per_hour", "stable",
+                                               "problems")}
+        st5["run"]["missed"] = rep["missed_picks"]
+        st5["run"]["waited_s"] = rep["robots"][0].get("waited_for_parts_s")
+        win.runbar.refresh()
+        st5["runbar"] = win.runbar.stats.text()
+        vp.repaint()
+        shot("28_palletize_done.png")
+
     def step_present():
         vp.frame()
         win.set_mode("Present")
@@ -1055,7 +1200,8 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
     plan = [(600, guard(step_build)), (1000, guard(step_drag)), (800, guard(step_program)),
             (800, guard(step_tool_drag)), (800, guard(step_run)), (2500, guard(step_run_mid)),
             (9000, guard(step_run_end)),
-            (800, guard(step_parts)), (800, guard(step_grippers)), (800, guard(step_present)), (2500, step_finish)]
+            (800, guard(step_parts)), (800, guard(step_grippers)), (800, guard(step_palletizing)),
+            (800, guard(step_present)), (2500, step_finish)]
 
     def chain(i=0):
         if i < len(plan):

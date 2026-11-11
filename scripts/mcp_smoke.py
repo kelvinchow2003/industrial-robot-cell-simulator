@@ -172,6 +172,30 @@ async def main(out_dir: Path) -> None:
         img = await call("render_view", width=800, height=500, azimuth_deg=120)
         (out_dir / "mcp_gripper_render.png").write_bytes(base64.b64decode(img["_data"]))
 
+        # ---- Phase 5: a palletizing cell from tool calls — conveyor, preview, one Palletize card, run
+        await call("new_cell", name="MCP palletizing")
+        ped = await call("add_pedestal")
+        rob = await call("add_robot", model="UR20", on=ped["id"])
+        pal = await call("add_pallet", type="EUR", y_mm=-850)
+        conv = await call("add_conveyor", x_mm=-600, y_mm=850, part="carton")
+        await call("mount_gripper", gripper="vacuum_quad")
+        prev = await call("preview_pallet", source=conv["id"], pallet=pal["id"], pattern="interlock", layers=5)
+        print("preview_pallet ->", {k: prev[k] for k in ("boxes", "boxes_per_layer", "stack_height_mm",
+                                                          "other_patterns", "warnings")})
+        card = await call("palletize", pattern="interlock", layers=5)
+        print("palletize ->", {k: card[k] for k in ("step", "boxes", "load_kg", "warnings")})
+        st = (await call("get_program"))["programs"][0]["steps"][0]
+        print("get_program ->", st["title"], "|", st["summary"], "|", st["status"], "|",
+              st["seconds_per_box"], "s/box")
+        await call("palletize", step=card["step"], layers=1, speed_pct=100)      # a quick physics check
+        rep = await call("run_program")
+        p = rep["pallets"][0]
+        print("run_program (1 layer) ->", {k: p.get(k) for k in ("boxes_placed", "boxes_per_hour", "stable",
+                                                                 "problems")},
+              "fed", rep.get("parts_fed"), "waited", rep["robots"][0].get("waited_for_parts_s"), "s")
+        img = await call("render_view", width=800, height=500, azimuth_deg=135)
+        (out_dir / "mcp_pallet_render.png").write_bytes(base64.b64decode(img["_data"]))
+
 
 if __name__ == "__main__":
     pos = [a for a in sys.argv[1:] if not a.startswith("--")]

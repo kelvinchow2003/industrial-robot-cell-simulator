@@ -27,6 +27,7 @@ NOTE_STYLE = {"warn": "background:#fdf2df; border:1px solid #f1d9ad; color:#8a5a
 class ProgramInspector(QFrame):
     status = Signal(str)
     add_waypoint_requested = Signal()
+    palletize_requested = Signal(str, str)        # (pallet id, step id): open the palletizing wizard
 
     def __init__(self, session, state: ProgramState, parent=None):
         super().__init__(parent, objectName="panelRight")
@@ -169,6 +170,9 @@ class ProgramInspector(QFrame):
         self.col.addWidget(title)
         self._note("note")
 
+        if step["type"] == "palletize":
+            self._build_palletize(step)
+            return
         if step["type"] == "wait":
             sec = NumberField(0, 600, 1, " s")
             sec.editingFinished.connect(lambda: self._commit_step(seconds=sec.value()))
@@ -224,6 +228,29 @@ class ProgramInspector(QFrame):
                 self._fields["frame"].setWordWrap(True)
                 self.col.addWidget(self._fields["frame"])
 
+    def _build_palletize(self, step: dict) -> None:
+        """A Palletize card: what it stacks, speed, edit pattern, box problems."""
+        lbl = QLabel(objectName="subtle")
+        lbl.setWordWrap(True)
+        self._fields["pal_lbl"] = lbl
+        self.col.addWidget(lbl)
+        spd = NumberField(5, 100, 0, " %")
+        spd.editingFinished.connect(lambda: self._commit_step(speed=spd.value() / 100))
+        self._fields["speed"] = spd
+        self._row(("Speed", spd))
+        edit = QPushButton("📦  Edit pattern…", objectName="primary")
+        edit.setToolTip("Pattern, layers, gap — or drag boxes around in the layer editor")
+        edit.clicked.connect(lambda: self.palletize_requested.emit(step.get("pallet") or "", step["id"]))
+        self.col.addWidget(edit)
+        self._fields["boxes"] = QLabel(objectName="subtle")
+        self._fields["boxes"].setWordWrap(True)
+        self._fields["boxes"].setTextFormat(Qt.TextFormat.RichText)
+        self.col.addWidget(self._fields["boxes"])
+        rem = QPushButton("🗑  Delete", objectName="danger")
+        rem.clicked.connect(self._delete_step)
+        self.col.addSpacing(4)
+        self.col.addWidget(rem)
+
     def _set(self, key, value) -> None:
         w = self._fields.get(key)
         if w is None or w.hasFocus():
@@ -246,7 +273,7 @@ class ProgramInspector(QFrame):
         cell = self.session.cell
         rid, i, _ = P.find_step(cell, step["id"])
         n = len(P.program_of(cell, rid)["steps"])
-        self._set("kind", {"move": "MOVE", "pick": "PICK", "place": "PLACE", "wait": "WAIT"}[step["type"]])
+        self._set("kind", step["type"].upper())
         self._set("of", f"Step {i + 1} of {n}  ·  {cell.get(rid).name}")
         t = self._fields["title"]
         if not t.hasFocus():
@@ -262,6 +289,24 @@ class ProgramInspector(QFrame):
             self._set_note("note", "ok", "")
         if step["type"] == "wait":
             self._set("seconds", step.get("seconds", 1.0))
+            return
+        if step["type"] == "palletize":
+            from ..sim import conveyor
+            src, pal = cell.objects.get(step.get("source") or ""), cell.objects.get(step.get("pallet") or "")
+            fd = conveyor.feed(src) if src else None
+            self._set("pal_lbl", f"{P.palletize_summary(cell, step)}<br>From <b>{src.name if src else '?'}</b>"
+                                 f"{' (' + fd['title'].lower() + 's)' if fd else ''} onto <b>{pal.name if pal else '?'}</b>")
+            self._set("speed", step.get("speed", 1.0) * 100)
+            if sp is not None and sp.boxes:
+                bad = [b for b in sp.boxes if b.level != "ok"]
+                per = (sp.t1 - sp.t0) / len(sp.boxes)
+                txt = f"{per:.1f} s per box · about {3600 / per:.0f} boxes / hour" if per > 0 else ""
+                for b in bad[:6]:
+                    col = "#d64545" if b.level == "bad" else "#c7811a"
+                    txt += f"<br><span style='color:{col}'>{b.title}: {b.reason}</span>"
+                if len(bad) > 6:
+                    txt += f"<br>… and {len(bad) - 6} more"
+                self._set("boxes", txt)
             return
         self._set("motion", step.get("motion", "joint"))
         self._set("speed", step.get("speed", 1.0) * 100)

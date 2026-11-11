@@ -39,6 +39,7 @@ from ..session import Session
 from ..sim import snapping
 from ..sim.commands import CommandError, MoveObject
 from ..sim.library import ITEMS_BY_KEY, ROBOTS
+from ..sim.parts import PART_KINDS
 
 ITEM_MIME = "application/x-cellsim-item"
 DRAG_START_PX = 4
@@ -481,6 +482,13 @@ class MujocoViewport(QOpenGLWidget):
             return None
         snap = snapping.snap_xy(self.session.cell, hit[0][:2], item.kind, item.params, set(), free=free, hint=hit[1])
         self._preview = {"key": key, "kind": item.kind, "params": dict(item.params), "snap": snap}
+        sup = self.session.cell.objects.get(snap.support or "")
+        if sup is not None and sup.kind == "conveyor" and item.kind in PART_KINDS:
+            # a part dropped on a belt: that conveyor brings this part from now on (PLAN §2.2)
+            self._preview["feed"] = sup.id
+            self.status.emit(f"Drop to make {sup.name} bring {item.title.lower()}s")
+            self.update()
+            return snap
         label = snap.label
         if item.kind == "robot" and snap.support is None and any(
                 o.kind == "pedestal" for o in self.session.cell.objects.values()):
@@ -539,6 +547,19 @@ class MujocoViewport(QOpenGLWidget):
             return pv["robot"]
         if not pv:
             return None
+        if pv.get("feed"):
+            try:
+                self.session.stack.run("set_params", {"id": pv["feed"], "params": {"feed": pv["key"]}})
+            except CommandError as e:
+                self.status.emit(str(e))
+                return None
+            self.set_selected(pv["feed"])
+            self.item_dropped.emit(pv["feed"])
+            conv = self.session.cell.get(pv["feed"])
+            self.status.emit(f"{conv.name} now brings {ITEMS_BY_KEY[pv['key']].title.lower()}s  ·  a photo-eye at "
+                             "its end tells the robot when one is there  ·  Ctrl+Z to undo")
+            self.update()
+            return pv["feed"]
         try:
             res = self.session.stack.run("add_object", {"item": pv["key"], "pos": pv["snap"].pos})
         except CommandError as e:
@@ -614,7 +635,7 @@ class MujocoViewport(QOpenGLWidget):
                 pts += [p - [r, r, 0], p + [r, r, h]]
             lo, hi = np.min(pts, axis=0), np.max(pts, axis=0)
             self.cam.lookat[:] = (lo + hi) / 2
-            self.cam.distance = float(np.clip(1.7 * np.linalg.norm(hi - lo), 1.2, 25))
+            self.cam.distance = float(np.clip(1.25 * np.linalg.norm(hi - lo), 1.2, 25))
         self.update()
 
     def set_view(self, name: str) -> None:

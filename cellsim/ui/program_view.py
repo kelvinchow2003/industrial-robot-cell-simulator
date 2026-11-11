@@ -38,7 +38,7 @@ SNAP_M = 0.04          # snap the tool onto a part's grasp point within this dis
 LEVEL_RGB = {"ok": (0.12, 0.44, 0.92), "warn": (0.85, 0.55, 0.10), "bad": (0.84, 0.27, 0.27)}
 GHOST_RGB = {"ok": (0.16, 0.72, 0.42), "warn": (0.90, 0.60, 0.12), "bad": (0.88, 0.26, 0.26)}
 LEVEL_QT = {"ok": "#1f6feb", "warn": "#c7811a", "bad": "#d64545"}
-STEP_QT = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794"}
+STEP_QT = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12"}
 
 
 class ProgramState(QObject):
@@ -254,10 +254,30 @@ class ProgramView:
         if plan is not None and len(plan.q) > 1:
             if self._path_cache is None or self._path_cache[0] is not plan:
                 kin = planner.kinematics(self.cell, rid)
-                self._path_cache = (plan, plan.tcp_path(kin, every=3))
+                every = max(3, len(plan.q) // 1500)          # a whole pallet is thousands of samples
+                self._path_cache = (plan, plan.tcp_path(kin, every=every))
             pts = self._path_cache[1]
             for a, b in zip(pts[:-1], pts[1:]):
                 vp._line(a, b, [0.12, 0.44, 0.92, 0.55], 2.0)
+        # palletize cards: the planned stack as ghost boxes (amber / red where a box has a problem)
+        if plan is not None:
+            for sp in plan.steps:
+                if sp.type != "palletize" or not sp.boxes:
+                    continue
+                try:
+                    st = P.find_step(self.cell, sp.id)[2]
+                    src = self.cell.get(st["source"])
+                    size = src.params["feed"]["params"]["size"]
+                except (KeyError, TypeError):
+                    continue
+                sel = sp.id == self.state.step
+                for b in sp.boxes:
+                    T = b.T_part
+                    rgba = {"ok": [0.80, 0.63, 0.43, 0.30 if sel else 0.16], "warn": [0.95, 0.66, 0.15, 0.45],
+                            "bad": [0.88, 0.25, 0.25, 0.5]}[b.level]
+                    c = T[:3, 3] + T[:3, 2] * size[2] / 2
+                    vp._geom(mujoco.mjtGeom.mjGEOM_BOX, [size[0] / 2 - 0.002, size[1] / 2 - 0.002, size[2] / 2 - 0.002],
+                             c, rgba, T[:3, :3])
         # waypoint markers
         for m in self.markers():
             sel = m["id"] == self.state.step
@@ -625,7 +645,7 @@ class ProgramView:
         try:
             if self.state.step:
                 _, _, st = P.find_step(self.cell, self.state.step)
-                if st["type"] != "wait":
+                if P.has_pose(st):
                     r = list(st["rpy"])
                     r[2] = math.remainder(r[2] + math.radians(deg), 2 * math.pi)
                     run("update_step", {"step": st["id"], "rpy": r})

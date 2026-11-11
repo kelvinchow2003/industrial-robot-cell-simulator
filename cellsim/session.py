@@ -11,7 +11,7 @@ from typing import Callable
 
 import numpy as np
 
-from .sim import grippers, parts, planner
+from .sim import conveyor, grippers, parts, planner
 from .sim import program as P
 from .sim.cell import Cell
 from .sim.commands import Command, CommandStack
@@ -100,9 +100,23 @@ class Session:
     def run_time(self) -> float:
         return self.runner.t if self.runner else 0.0
 
+    @property
+    def run_length(self) -> float:
+        """How long this run lasts: the cycle, plus any time robots wait for conveyors."""
+        return max(self.cycle_time, self.runner.duration if self.runner else 0.0)
+
     # ---- running ----------------------------------------------------------------
+    def _check_pools(self) -> None:
+        """Programs changed how many parts a conveyor must bring: rebuild with the right pool."""
+        for cid, ps in self.engine.info.feeds.items():
+            conv = self.cell.objects.get(cid)
+            if conv is not None and len(ps) != conveyor.pool_size(self.cell, conv):
+                self.rebuild()
+                return
+
     def start_run(self) -> None:
         """Back to t = 0 and start every robot's program (physics on)."""
+        self._check_pools()
         self.engine.reset()
         self.runner = ProgramRunner(self.engine, self.plans())
         self.playing = True
@@ -136,25 +150,33 @@ class Session:
     def seek(self, t: float) -> None:
         """Jump to time t of the run (re-simulates from the start; physics is deterministic)."""
         playing = self.playing
+        self._check_pools()
         self.engine.reset()
         self.runner = ProgramRunner(self.engine, self.plans())
-        if t > 0:
-            self.engine.step(min(t, self.runner.duration + SETTLE_S), control=self.runner)
+        while t > self.runner.t + 1e-9 and not self.finished:
+            self.engine.step(min(t - self.runner.t, 1.0), control=self.runner)
         self.playing = playing
 
     def step_to_next(self) -> str | None:
         """Run to the end of the current program step (of the longest program) and pause."""
         if self.runner is None or self.finished:
+            self._check_pools()
             self.engine.reset()
             self.runner = ProgramRunner(self.engine, self.plans())
-        t = self.runner.t
-        ends = sorted({sp.t1 for p in self.plans().values() for sp in p.steps if sp.t1 > t + 1e-3})
+        plans = self.plans()
+        if not plans:
+            return None
+        rid = max(plans, key=lambda r: plans[r].duration)      # the longest program sets the pace
+        c = self.runner.clock(rid)
+        ends = sorted({sp.t1 for sp in plans[rid].steps if sp.t1 > c + 1e-3})
         if not ends:
             self.playing = False
             return None
-        self.engine.step(ends[0] - t, control=self.runner)
+        guard = self.runner.t + ends[0] - c + 60.0
+        while self.runner.clock(rid) < ends[0] - 1e-6 and self.runner.t < guard:
+            self.engine.step(min(max(ends[0] - self.runner.clock(rid), 0.002), 0.5), control=self.runner)
         self.playing = False
-        return next((sp.id for p in self.plans().values() for sp in p.steps if abs(sp.t1 - ends[0]) < 1e-6), None)
+        return next((sp.id for sp in plans[rid].steps if abs(sp.t1 - ends[0]) < 1e-6), None)
 
     def reset(self) -> None:
         self.engine.reset()
@@ -163,7 +185,10 @@ class Session:
     def run_headless(self, extra: float = SETTLE_S) -> dict:
         """Run every program from the start to the end (plus settling) and report."""
         self.start_run()
-        self.engine.step(self.runner.duration + extra, control=self.runner)
+        guard = self.cycle_time * 3 + 120.0
+        while not self.runner.done and self.runner.t < guard:
+            self.engine.step(max(min(self.runner.duration - self.runner.t, 2.0), 0.05), control=self.runner)
+        self.engine.step(extra, control=self.runner)
         self.playing = False
         return self.report()
 
@@ -176,9 +201,11 @@ class Session:
             rows = [{"step": sp.id, "title": P.step_title(cell, s), "status": sp.level,
                      **({"problem": sp.reason} if sp.reason else {}),
                      "t_s": [round(sp.t0, 2), round(sp.t1, 2)]} for s, sp in zip(steps, plan.steps)]
-            n_place = sum(1 for s in steps if s["type"] == "place")
+            n_place = plan.places
             entry = {"robot": rid, "steps": rows, "cycle_time_s": round(plan.duration, 2),
                      "status": plan.level, "gripper": grippers.describe(cell.get(rid).params)}
+            if self.runner is not None and self.runner.waited(rid) > 0.05:
+                entry["waited_for_parts_s"] = round(self.runner.waited(rid), 1)
             if self.runner is not None:
                 loads = [e for e in self.runner.log if e.robot == rid and e.load_pct is not None]
                 if loads:
@@ -190,6 +217,7 @@ class Session:
             out["robots"].append(entry)
         if self.runner is not None:
             out["sim_time_s"] = round(self.runner.t, 2)
+            out["run_time_s"] = round(self.runner.duration, 2)
             out["events"] = [e.to_dict() for e in self.runner.log]
             out["missed_picks"] = sum(1 for e in self.runner.log if e.kind == "missed")
             out["dropped_parts"] = [e.part for e in self.runner.log if e.kind == "dropped"]
@@ -204,10 +232,92 @@ class Session:
                 if moved > KNOCK_M and o.id not in handled:
                     knocked.append(o.id)
         out["parts"] = rows
+        fed = eng.fed()
+        if fed:
+            out["parts_fed"] = {cid: sum(1 for p in fed if conveyor.owner(p) == cid) for cid in eng.info.feeds}
+        pallets = self._pallet_report()
+        if pallets:
+            out["pallets"] = pallets
         if self.runner is not None:
             # parts nobody picked that still moved: something bumped them (arm, tool or a carried part)
             out["knocked_parts"] = knocked
         return out
+
+    def _pallet_report(self) -> list[dict]:
+        """Per Palletize card: how many boxes went on, boxes per hour, and every box that
+        didn't end up where it should — with what to change."""
+        from .sim import pallet_pattern as pp
+        out = []
+        placed = {(sid, box): (part, t) for sid, box, part, t in (self.runner.placed if self.runner else [])}
+        for rid, plan in self.plans().items():
+            steps = {s["id"]: s for s in (P.program_of(self.cell, rid) or {}).get("steps", [])}
+            for sp in plan.steps:
+                if sp.type != "palletize" or not sp.boxes:
+                    continue
+                st = steps[sp.id]
+                spec = {**pp.DEFAULT_SPEC, **(st.get("pattern") or {})}
+                pal = self.cell.objects.get(st.get("pallet"))
+                entry = {"step": sp.id, "robot": rid, "pallet": st.get("pallet"),
+                         "pattern": spec.get("pattern"), "layers": int(spec.get("layers", 1)),
+                         "boxes_planned": len(sp.boxes), "boxes_skipped": sum(b.level == planner.BAD for b in sp.boxes)}
+                if self.runner is not None:
+                    problems = []
+                    done = [(b, placed[(sp.id, b.index)]) for b in sp.boxes if (sp.id, b.index) in placed]
+                    entry["boxes_placed"] = len(done)
+                    if done:
+                        t_last = max(t for _, (_, t) in done)
+                        if t_last > 0:
+                            entry["boxes_per_hour"] = round(3600 * len(done) / max(t_last, 1e-3))
+                    for b, (part, _) in done:
+                        why = self._box_problem(b, part, st, spec, pal)
+                        if why:
+                            problems.append({"box": b.index + 1, "layer": b.layer + 1, "part": part, **why})
+                    entry["stable"] = not any(p["problem"] in ("fell", "tipped") for p in problems)
+                    entry["problems"] = problems[:20]
+                    if len(problems) > 20:
+                        entry["more_problems"] = len(problems) - 20
+                out.append(entry)
+        return out
+
+    def _box_problem(self, b, part: str, step: dict, spec: dict, pal) -> dict | None:
+        """Where box ``b`` ended up vs where it should be; None = within 15 mm and 3°."""
+        eng = self.engine
+        p, quat = eng.object_world_pose(part)
+        R = np.zeros(9)
+        import mujoco
+        mujoco.mju_quat2Mat(R, quat)
+        R = R.reshape(3, 3)
+        T = b.T_part
+        off = p - T[:3, 3]
+        tilt = float(np.degrees(np.arccos(np.clip(R[:, 2] @ np.array([0, 0, 1.0]), -1, 1))))
+        horiz = float(np.linalg.norm(off[:2]))
+        obj = eng.part_obj(part)
+        h = float(obj.params["size"][2]) if obj else 0.2
+        if off[2] < -h / 2 or tilt > 45:
+            kind = "fell"
+        elif tilt > 6:
+            kind = "tipped"
+        elif horiz > 0.015 or abs(off[2]) > 0.015:
+            kind = "shifted"
+        else:
+            return None
+        gap = float(spec.get("gap", 0.004))
+        dropped = kind == "fell" and tilt < 10           # level, just lower: nothing was under it
+        if dropped:
+            fix = "nothing held it up there — every box needs one under it on the layer below"
+        elif kind in ("fell", "tipped") and b.layer > 0:
+            fix = "it isn't well supported by the layer below — use interlock or column, less overhang"
+        elif kind in ("fell", "tipped"):
+            fix = "check it isn't hanging over the pallet edge; slow the program down"
+        elif gap < 0.004:
+            fix = f"boxes are only {gap * 1000:.0f} mm apart and push each other — use a 5 mm gap"
+        else:
+            fix = "a neighbour pushed it — slow down, or add a few mm to the gap"
+        desc = {"fell": (f"dropped {abs(off[2]) * 1000:.0f} mm" if dropped else
+                         f"fell off (ended {abs(off[2]) * 1000:.0f} mm lower)"),
+                "tipped": f"tipped {tilt:.0f}°", "shifted": f"is {max(horiz, abs(off[2])) * 1000:.0f} mm off"}[kind]
+        return {"problem": kind, "what": f"Box {b.index + 1} (layer {b.layer + 1}) {desc}", "fix": fix,
+                "offset_mm": [round(float(v) * 1000) for v in off], "tilt_deg": round(tilt, 1)}
 
     def knocked(self) -> list[str]:
         return self.report().get("knocked_parts", [])

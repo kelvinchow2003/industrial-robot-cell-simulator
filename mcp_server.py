@@ -47,7 +47,13 @@ server = MCPServer(
         "Grippers: every robot starts with a single vacuum cup; mount_gripper swaps it (4-cup vacuum or foam "
         "pad for cartons, parallel jaw / Robotiq 2F-85 for bottles, cans and machined parts, bag clamp for "
         "sacks) and re-fits existing picks. The run report gives each carry's peak grip load (% of what the "
-        "gripper can hold); grasp mode 'physical' makes parts really slip when it exceeds 100 %."),
+        "gripper can hold); grasp mode 'physical' makes parts really slip when it exceeds 100 %. "
+        "Palletizing: add_conveyor brings parts (a carton by default) to an end stop with a photo-eye; "
+        "add_pallet; then palletize(pattern, layers) writes ONE program card that stacks the whole pallet "
+        "(column / interlock / pinwheel, or your own layout). preview_pallet compares patterns without "
+        "changing anything. run_program reports boxes placed, boxes per hour and any box that shifted, "
+        "tipped or fell, with what to change. A good layout: robot on a pedestal, conveyor end and pallet "
+        "each 0.7-1.1 m from the robot base, about 90° apart."),
 )
 
 _backend: AppBackend | HeadlessBackend | None = None
@@ -393,6 +399,128 @@ def import_gripper(path: str, type: str = "vacuum", mass_kg: float | None = None
     return out
 
 
+# ---------------------------------------------------------------- conveyors + palletizing (Phase 5)
+def _feed(part: str | None, turned: bool, count: int | None):
+    if part is None:
+        return None
+    if part.strip().lower() in ("", "none", "nothing", "empty"):
+        return None
+    return {"item": part, "turned": turned, "count": count}
+
+
+@server.tool()
+def add_conveyor(length_mm: float = 2000, width_mm: float = 600, height_mm: float = 750,
+                 speed_mm_s: float = 300, part: str | None = "carton", part_turned: bool = False,
+                 count: int | None = None, x_mm: float = 0, y_mm: float = 0, yaw_deg: float = 0,
+                 name: str | None = None) -> dict:
+    """Add a belt conveyor that brings parts to the robot. Parts flow along the conveyor's own +x
+    (turn it with yaw_deg) and queue at an end stop at that end, where a photo-eye tells the robot
+    one is ready. x/y = the conveyor's centre; height_mm = belt top. `part` = a part key from
+    list_library (carton, small_box, sack, bottle_tray, an imported part…) or 'none';
+    part_turned=True turns it 90° on the belt; count = how many it brings (default: as many as the
+    programs pick). Then palletize() or generate_pick_place(part=<conveyor id>) picks from it."""
+    params = {"size": _m(length_mm, width_mm, height_mm), "speed": speed_mm_s / 1000,
+              "feed": _feed(part, part_turned, count)}
+    return _add("conveyor", x_mm, y_mm, 0, yaw_deg, params, name)
+
+
+@server.tool()
+def set_conveyor(id: str, part: str | None = None, part_turned: bool | None = None, count: int | None = None,
+                 speed_mm_s: float | None = None, length_mm: float | None = None, width_mm: float | None = None,
+                 height_mm: float | None = None) -> dict:
+    """Change a conveyor: what it brings (`part` key, or 'none'), whether the part is turned 90° on
+    the belt, how many (count), belt speed, or its size. Only what you give changes."""
+    b = _b()
+    try:
+        obj = next(o for o in b.call("get_cell", {})["objects"] if o["id"] == id)
+    except StopIteration:
+        raise ToolError(f"No object '{id}'") from None
+    if obj["kind"] != "conveyor":
+        raise ToolError(f"'{id}' is a {obj['kind']}, not a conveyor")
+    p = obj["params"]
+    params: dict = {}
+    fd = p.get("feed")
+    if part is not None or part_turned is not None or count is not None:
+        item = part if part is not None else (fd or {}).get("item")
+        if item is None and part is None:
+            raise ToolError("This conveyor brings nothing yet — give part=")
+        turned = part_turned if part_turned is not None else bool((fd or {}).get("turned"))
+        params["feed"] = _feed(item, turned, count if count is not None else (fd or {}).get("count"))
+    if speed_mm_s is not None:
+        params["speed"] = speed_mm_s / 1000
+    if any(v is not None for v in (length_mm, width_mm, height_mm)):
+        size = [v * 1000 for v in p["size"]]
+        for i, v in enumerate((length_mm, width_mm, height_mm)):
+            if v is not None:
+                size[i] = v
+        params["size"] = _m(*size)
+    if not params:
+        raise ToolError("Nothing to change")
+    return _call("execute", command="set_params", args={"id": id, "params": params})
+
+
+def _layout(rows):
+    if rows is None:
+        return None
+    try:
+        return [[float(r[0]) / 1000, float(r[1]) / 1000, math.radians(float(r[2]) if len(r) > 2 else 0.0)]
+                for r in rows]
+    except (TypeError, ValueError, IndexError):
+        raise ToolError("layouts are lists of [x_mm, y_mm, yaw_deg] box centres on the pallet") from None
+
+
+@server.tool()
+def palletize(pallet: str | None = None, source: str | None = None, pattern: str | None = None,
+              layers: int | None = None, gap_mm: float | None = None, overhang_mm: float | None = None,
+              robot: str | None = None, layout_mm: list[list[float]] | None = None,
+              layout_even_mm: list[list[float]] | None = None, speed_pct: float | None = None,
+              step: str | None = None) -> dict:
+    """Stack a whole pallet in ONE program card: the robot takes every part the conveyor `source`
+    brings and builds `layers` layers on `pallet`. pattern: 'column' (densest, seams line up),
+    'interlock' (default: even layers turned so boxes bridge — most stable), 'pinwheel', or your own
+    layout via layout_mm = [[x_mm, y_mm, yaw_deg], ...] (box centres, pallet centre = 0,0, for the
+    odd layers; layout_even_mm for the even ones, default the same). gap_mm (default 4) between
+    boxes; overhang_mm (default 20) allowed past each pallet edge. Within each layer the farthest
+    box goes first and each box slides in from its open side. step=<id> changes an existing
+    Palletize card instead of adding one. Returns boxes per layer, the total, stack height, load
+    and any warnings; then get_program shows per-box reach problems and run_program the physics."""
+    args: dict = {}
+    for k, v in (("pallet", pallet), ("source", source), ("pattern", pattern), ("layers", layers),
+                 ("robot", robot), ("step", step)):
+        if v is not None:
+            args[k] = v
+    if gap_mm is not None:
+        args["gap"] = gap_mm / 1000
+    if overhang_mm is not None:
+        args["overhang"] = overhang_mm / 1000
+    if speed_pct is not None:
+        args["speed"] = speed_pct / 100
+    if layout_mm is not None:
+        args["layout"] = _layout(layout_mm)
+    if layout_even_mm is not None:
+        args["layout_even"] = _layout(layout_even_mm)
+    res = _call("execute", command="palletize", args=args)
+    return res
+
+
+@server.tool()
+def preview_pallet(pallet: str | None = None, source: str | None = None, part: str | None = None,
+                   box_mm: list[float] | None = None, pattern: str = "interlock", layers: int = 5,
+                   gap_mm: float = 4, overhang_mm: float = 20,
+                   layout_mm: list[list[float]] | None = None) -> dict:
+    """Try a pallet pattern without changing anything: boxes per layer, total, stack height, the
+    odd / even layer layouts (x_mm, y_mm, yaw_deg), how many boxes each other pattern would fit,
+    and stability warnings. The box comes from `source` (a conveyor), `part` (a library key) or
+    box_mm [l, w, h]; the pallet from `pallet` (default EUR 1200×800)."""
+    args: dict = {"pallet": pallet, "source": source, "item": part, "pattern": pattern, "layers": layers,
+                  "gap": gap_mm / 1000, "overhang": overhang_mm / 1000}
+    if box_mm is not None:
+        args["box"] = _m(*box_mm)
+    if layout_mm is not None:
+        args["layout"] = _layout(layout_mm)
+    return _call("preview_pallet", **args)
+
+
 # ---------------------------------------------------------------- programming (Phase 2)
 _MOTION = {"free": "joint", "joint": "joint", "straight": "linear", "linear": "linear"}
 
@@ -414,7 +542,8 @@ def _down(yaw_deg: float | None) -> list[float]:
 def generate_pick_place(part: str, target: str | None = None, x_mm: float | None = None,
                         y_mm: float | None = None, robot: str | None = None, approach_mm: float | None = None,
                         rotate_part_deg: float | None = None, index: int | None = None) -> dict:
-    """Pick & place in one call (the app's "3 clicks"): the robot picks `part` (a box id) and puts it
+    """Pick & place in one call (the app's "3 clicks"): the robot picks `part` (a part id — or a
+    conveyor id: the next part it brings, the robot waits for it) and puts it
     on `target` (pallet / table / pedestal / another box), at cell point x/y on it (default: its
     centre) — or on the floor at x/y when target is omitted. Adds 6 steps: move above part, pick,
     lift, move above target, place, retract. robot defaults to the one that can reach both.
@@ -562,7 +691,9 @@ def get_program(robot: str | None = None) -> dict:
 def run_program(seconds: float | None = None) -> dict:
     """Run every robot's program from the start with physics (to the end, or for `seconds`) and report:
     cycle time, places per hour, each step's status, grips / releases / missed picks, and where
-    every part ended up. The app (if open) shows the result."""
+    every part ended up. Palletizing: boxes placed, boxes per hour, time spent waiting for the
+    conveyor, and every box that shifted / tipped / fell, with a suggested fix. The app (if open)
+    shows the result."""
     return _call("run_program", seconds=seconds)
 
 

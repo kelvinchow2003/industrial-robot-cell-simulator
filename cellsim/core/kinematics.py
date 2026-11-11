@@ -22,6 +22,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+import math
+
 import numpy as np
 
 from .ur_models import URModel
@@ -173,6 +175,7 @@ class Kinematics:
         self._O = [_origin_matrix(*j) for j in spec["joints"]]
         self._flange = _origin_matrix(0, 0, 0, *FLANGE_RPY)   # wrist_3 -> flange
         self._tool0 = _origin_matrix(0, 0, 0, *TOOL0_RPY)     # flange  -> tool0
+        self._flange_tcp = self._flange @ self._tool0 @ self._tcp
         self._offsets = spec["offsets"]                       # mesh mount offsets
         self._mesh_paths = spec["paths"]
 
@@ -183,6 +186,7 @@ class Kinematics:
     def set_tcp(self, pose: Optional[np.ndarray]) -> None:
         """Set the TCP offset from tool0 ([x,y,z,rx,ry,rz])."""
         self._tcp = np.eye(4) if pose is None else pose_to_matrix(pose)
+        self._flange_tcp = self._flange @ self._tool0 @ self._tcp      # wrist_3 -> TCP, for fk_frames
 
     def set_base_height(self, z: float) -> None:
         """Mount the whole robot ``z`` metres above the floor (e.g. on a
@@ -222,23 +226,19 @@ class Kinematics:
         exactly as UR's URDF does — so these frames drive both the Jacobian and
         the placement of UR's real visual meshes.
         """
-        q = np.asarray(q, dtype=float)
         frames = [self._base.copy()]              # base lifted by any mount height
-        F = self._base.copy()
-        for i in range(6):
-            F = F @ self._O[i] @ _rotz(q[i])
-            frames.append(F.copy())
-        tool0 = F @ self._flange @ self._tool0
-        frames.append(tool0 @ self._tcp)          # index 7: TCP
+        F = self._base
+        for i, qi in enumerate(np.asarray(q, dtype=float).tolist()):   # python floats: ~2x faster here
+            c, s = math.cos(qi), math.sin(qi)
+            F = F @ self._O[i] @ np.array(((c, -s, 0.0, 0.0), (s, c, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0),
+                                           (0.0, 0.0, 0.0, 1.0)))
+            frames.append(F)
+        frames.append(F @ self._flange_tcp)       # index 7: TCP
         return frames
 
     def tool0(self, q: np.ndarray) -> np.ndarray:
         """The UR tool0 frame (flange TCP) without any extra tool offset."""
-        q = np.asarray(q, dtype=float)
-        F = self._base.copy()
-        for i in range(6):
-            F = F @ self._O[i] @ _rotz(q[i])
-        return F @ self._flange @ self._tool0
+        return self.fk_frames(q)[6] @ self._flange @ self._tool0
 
     def forward(self, q: np.ndarray, tcp: bool = True) -> np.ndarray:
         """Base->TCP (tcp=True) or base->tool0 (tcp=False) transform."""

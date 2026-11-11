@@ -14,12 +14,14 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxL
                                QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from ..session import Session
-from ..sim import grippers, parts, snapping
+from ..sim import conveyor, grippers, parts, snapping
 from ..sim.commands import CommandError
-from ..sim.library import ROBOTS
+from ..sim import program as P
+from ..sim.library import ITEMS, ROBOTS, load_parts
 
 KIND_LABEL = {"robot": "Robot", "box": "Carton", "bottle": "Bottle / can", "tray": "Multi-pack", "bag": "Sack",
-              "mesh": "CAD part", "table": "Table", "pedestal": "Pedestal", "pallet": "Pallet"}
+              "mesh": "CAD part", "table": "Table", "pedestal": "Pedestal", "pallet": "Pallet",
+              "conveyor": "Conveyor"}
 
 
 class NumberField(QLineEdit):
@@ -60,6 +62,7 @@ class Inspector(QFrame):
     status = Signal(str)
     selection_request = Signal(object)
     gripper_import_requested = Signal(str)     # robot id: open the custom gripper wizard
+    palletize_requested = Signal(str, str)     # (pallet id, existing Palletize step id or ""): open the wizard
 
     def __init__(self, session: Session, parent=None):
         super().__init__(parent, objectName="panelRight")
@@ -141,7 +144,7 @@ class Inspector(QFrame):
             self.oid = None
         obj = cell.objects.get(self.oid) if self.oid else None
         shape = ("cell",) if obj is None else (obj.id, obj.kind, obj.params.get("model"), self._advanced_open,
-                                               len(grippers.GRIPPERS))
+                                               len(grippers.GRIPPERS), self._pallet_steps(obj))
         if shape != self._shape:
             self._shape = shape
             self._clear()
@@ -250,6 +253,11 @@ class Inspector(QFrame):
                 self._fields["dynamic"] = dyn
                 self.col.addWidget(dyn)
 
+        if obj.kind == "conveyor":
+            self._build_conveyor()
+        if obj.kind in ("pallet", "table"):
+            self._build_pallet(obj)
+
         self._section("Placement")
         px, py = _spin(-50000, 50000, 0, " mm"), _spin(-50000, 50000, 0, " mm")
         px.editingFinished.connect(lambda: self._commit_pos(0, px.value()))
@@ -290,6 +298,74 @@ class Inspector(QFrame):
             yaw.editingFinished.connect(self._commit_yaw)
             self._fields.update(pz=pz, yaw=yaw)
             self._row(("Z (height)", pz), ("Yaw", yaw))
+
+    def _build_conveyor(self) -> None:
+        """What the belt brings and how fast."""
+        self._section("Conveyor")
+        load_parts()
+        feed = QComboBox()
+        feed.addItem("Nothing", "")
+        for it in ITEMS:
+            if it.kind in parts.PART_KINDS:
+                feed.addItem(f"{it.title}   ·   {it.subtitle}", it.key)
+        feed.setToolTip("What the conveyor brings — or drop a part tile onto the belt")
+        feed.activated.connect(lambda i: self._commit_feed(item=feed.itemData(i)))
+        self._fields["feed"] = feed
+        self._row(("Brings", feed))
+        speed = _spin(20, 2000, 0, " mm/s", 50)
+        speed.editingFinished.connect(lambda: self._commit_params({"speed": speed.value() / 1000}))
+        self._fields["speed"] = speed
+        turned = QCheckBox("Turned 90°")
+        turned.setToolTip("The part rides on the belt turned 90° (its length across the belt)")
+        turned.toggled.connect(lambda v: self._commit_feed(turned=bool(v)))
+        self._fields["turned"] = turned
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Speed", objectName="subtle"))
+        row.addWidget(speed, 1)
+        row.addWidget(turned)
+        self.col.addLayout(row)
+        self._fields["feed_lbl"] = QLabel(objectName="subtle")
+        self._fields["feed_lbl"].setWordWrap(True)
+        self.col.addWidget(self._fields["feed_lbl"])
+
+    def _commit_feed(self, item: str | None = None, turned: bool | None = None) -> None:
+        obj = self.session.cell.objects.get(self.oid)
+        if obj is None:
+            return
+        fd = conveyor.feed(obj)
+        key = (fd or {}).get("item") if item is None else item
+        tv = bool((fd or {}).get("turned")) if turned is None else turned
+        if (key or None) == ((fd or {}).get("item")) and tv == bool((fd or {}).get("turned")):
+            return
+        self._run("set_params", {"id": self.oid, "params": {
+            "feed": {"item": key, "turned": tv, "count": (fd or {}).get("count")} if key else None}})
+
+    def _pallet_steps(self, obj) -> tuple:
+        """(robot id, step id) of every Palletize card that stacks onto ``obj``."""
+        if obj is None or obj.kind not in ("pallet", "table"):
+            return ()
+        return tuple((rid, s["id"]) for rid, prog in self.session.cell.programs.items()
+                     for s in prog.get("steps", []) if s["type"] == "palletize" and s.get("pallet") == obj.id)
+
+    def _build_pallet(self, obj) -> None:
+        """Palletizing: the pattern stacked here, or a button to make one."""
+        steps = self._pallet_steps(obj)
+        if obj.kind == "table" and not steps:
+            return
+        self._section("Palletizing")
+        if steps:
+            rid, sid = steps[0]
+            lbl = QLabel(objectName="subtle")
+            lbl.setWordWrap(True)
+            self._fields["pallet_lbl"] = lbl
+            self.col.addWidget(lbl)
+            b = QPushButton("📦  Edit pattern…", objectName="ghost")
+            b.clicked.connect(lambda: self.palletize_requested.emit(obj.id, sid))
+        else:
+            b = QPushButton("📦  Palletize this pallet…", objectName="primary")
+            b.setToolTip("Pick a pattern and layers — the robot's whole program is written for you")
+            b.clicked.connect(lambda: self.palletize_requested.emit(obj.id, ""))
+        self.col.addWidget(b)
 
     def _build_gripper(self) -> None:
         """Gripper on the robot's flange: which one, grasp mode, what it adds up to."""
@@ -416,6 +492,34 @@ class Inspector(QFrame):
                 self._set("mass", p.get("mass", 1.0))
                 self._set("material", p.get("material") or parts.DEFAULT_MATERIAL[obj.kind])
                 self._set("dynamic", p.get("dynamic", True))
+            if obj.kind == "conveyor":
+                fd = conveyor.feed(obj)
+                self._set("feed", (fd or {}).get("item", ""))
+                self._set("speed", float(p.get("speed", conveyor.DEFAULT_SPEED)) * 1000)
+                self._set("turned", bool((fd or {}).get("turned")))
+                d = conveyor.describe(obj)
+                if fd:
+                    why = conveyor.check_feed(obj, fd)
+                    self._set("feed_lbl", (f"⚠ {why}" if why else
+                                           f"A {fd['title'].lower()} ({fd['params'].get('mass', 0):g} kg) every "
+                                           f"{d['seconds_between_parts']:g} s; the first reaches the end stop after "
+                                           f"{d['first_part_arrives_s']:g} s. A photo-eye there tells the robot.")
+                              + "<br><span style='color:#8a96a3'>Drop a part tile on the belt to change it.</span>")
+                else:
+                    self._set("feed_lbl", "Brings nothing yet — <b>drop a part tile onto the belt</b>, "
+                                          "or choose one above.")
+            steps = self._pallet_steps(obj)
+            if steps and "pallet_lbl" in self._fields:
+                rid, sid = steps[0]
+                st = P.find_step(cell, sid)[2]
+                rob = cell.objects.get(rid)
+                plan = self.session.plan(rid)
+                spl = plan.step(sid) if plan else None
+                state = ""
+                if spl is not None and spl.level != "ok":
+                    state = f"<br><span style='color:#c7811a'>⚠ {spl.reason}</span>"
+                self._set("pallet_lbl", f"Stacked by <b>{rob.name if rob else rid}</b>: "
+                                        f"{P.palletize_summary(cell, st)}{state}")
         self._set("px", obj.pose.pos[0] * 1000)
         self._set("py", obj.pose.pos[1] * 1000)
         self._set("pz", obj.pose.pos[2] * 1000)

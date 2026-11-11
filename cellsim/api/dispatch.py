@@ -10,7 +10,8 @@ Methods (all params/results are JSON):
     get_state, sim{action: play|pause|reset|step, seconds}, render_view{width,
     height, azimuth, elevation, distance, lookat}, save_cell{path},
     load_cell{path}, export_mjcf{path}, get_program{robot}, check_reach{robot, pos, rpy},
-    run_program{seconds}, get_report, export_urscript{robot, path}
+    run_program{seconds}, get_report, export_urscript{robot, path},
+    preview_pallet{pallet, source | item, pattern, layers, gap, overhang, layout, layout_even}
 """
 from __future__ import annotations
 
@@ -160,11 +161,49 @@ class Dispatcher:
                 if sp.reason:
                     d["problem"] = sp.reason
                 d["t_s"] = [round(sp.t0, 2), round(sp.t1, 2)]
+                if sp.type == "palletize" and sp.boxes:
+                    d["boxes"] = len(sp.boxes)
+                    d["seconds_per_box"] = round((sp.t1 - sp.t0) / len(sp.boxes), 2)
+                    bad = [b for b in sp.boxes if b.level != "ok"]
+                    if bad:
+                        d["box_problems"] = [{"box": b.index + 1, "layer": b.layer + 1, "status": b.level,
+                                              "problem": b.reason} for b in bad[:12]]
             tcp = planner.tcp_world(s.cell, rid)
             out.append({"robot": rid, "model": obj.params["model"], **P.settings(P.program_of(s.cell, rid)),
                         "tool_mm": [round(float(v) * 1000, 1) for v in tcp[:3, 3]],
                         "cycle_time_s": round(plan.duration, 2) if plan else 0.0, "steps": steps})
         return {"programs": out}
+
+    def m_preview_pallet(self, pallet: str | None = None, source: str | None = None, item: str | None = None,
+                         box: list | None = None, pattern: str = "interlock", layers: int = 5, gap: float = 0.004,
+                         overhang: float = 0.02, layout: list | None = None, layout_even: list | None = None) -> dict:
+        """What a pallet pattern would look like (boxes per layer, layouts, warnings) — changes nothing.
+        The box size comes from `source` (a conveyor's part), a part library `item`, or `box` [l, w, h] (m)."""
+        from ..sim import conveyor
+        from ..sim import pallet_pattern as pp
+        from ..sim.library import find_item
+        cell = self.session.cell
+        size, mass, what = [1.2, 0.8, 0.144], None, None
+        if pallet:
+            size = cell.get(pallet).params["size"]
+        if source:
+            fd = conveyor.feed(cell.get(source))
+            if fd is None:
+                raise ApiError(f"{cell.get(source).name} brings nothing")
+            box, mass, what = fd["params"]["size"], fd["params"].get("mass"), fd["title"]
+        elif item:
+            it = find_item(item)
+            if it is None or "size" not in it.params:
+                raise ApiError(f"Unknown part '{item}'")
+            box, mass, what = it.params["size"], it.params.get("mass"), it.title
+        if box is None:
+            raise ApiError("Give source (a conveyor), item (a part) or box [l, w, h]")
+        spec = {"pattern": "custom" if layout else pattern, "layers": layers, "gap": gap, "overhang": overhang}
+        if layout:
+            spec["a"] = layout
+            spec["b"] = layout_even
+        out = pp.describe(size[:2], box, spec, mass)
+        return {**({"part": what} if what else {}), "box_mm": [round(v * 1000) for v in box[:3]], **out}
 
     def m_get_gripper(self, robot: str | None = None) -> dict:
         from ..sim import grippers

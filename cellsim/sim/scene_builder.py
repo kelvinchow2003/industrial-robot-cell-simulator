@@ -17,7 +17,7 @@ from xml.sax.saxutils import quoteattr
 import mujoco
 import numpy as np
 
-from . import parts
+from . import conveyor, parts
 from .cell import Cell, CellObject
 from .gripper_mjcf import GripperBuild, add_gripper
 from .library import ROBOTS
@@ -121,7 +121,50 @@ def _pallet_xml(obj: CellObject) -> str:
     return f'    <body name="{obj.id}" {_pose_attrs(obj)}>{"".join(parts)}</body>'
 
 
-SIMPLE_BUILDERS = {"table": _table_xml, "pedestal": _pedestal_xml, "pallet": _pallet_xml}
+def _conveyor_xml(obj: CellObject) -> str:
+    """Belt conveyor, flow along local +x: a rubber belt on a frame with legs, side guides
+    and an end stop (all solid), rollers and a photo-eye (looks only)."""
+    L, W, H = (float(v) for v in obj.params["size"])
+    t, frame = conveyor.BELT_T, _rgba(obj)
+    vis = 'contype="0" conaffinity="0" group="1"'
+    g = [f'<geom name="{obj.id}/belt" type="box" size="{L/2:.6g} {W/2:.6g} {t/2:.6g}" pos="0 0 {H - t/2:.6g}" '
+         f'rgba="0.12 0.13 0.14 1" friction="0.005 0.005 0.0001" priority="1"/>']
+    # ^ the belt moves with what is on it, so it doesn't brake parts: the engine drives
+    #   them (friction-limited) instead — see Engine._feeds_tick
+    for s in (-1, 1):
+        y = s * (W / 2 + 0.03)
+        g.append(f'<geom type="box" size="{L/2:.6g} 0.03 0.05" pos="0 {y:.6g} {H - 0.04:.6g}" rgba="{frame}" {vis}/>')
+        g.append(f'<geom name="{obj.id}/guide{(s + 1) // 2}" type="box" size="{L/2:.6g} 0.006 {conveyor.GUIDE_H/2:.6g}" '
+                 f'pos="0 {s * (W / 2 + 0.006):.6g} {H + conveyor.GUIDE_H/2:.6g}" rgba="0.78 0.80 0.83 1"/>')
+        nlegs = 2 + int(L > 2.5)
+        for i in range(nlegs):
+            x = -L / 2 + 0.12 + i * (L - 0.24) / (nlegs - 1)
+            g.append(f'<geom type="box" size="0.025 0.025 {(H - 0.09)/2:.6g}" pos="{x:.6g} {s * (W/2 + 0.03):.6g} '
+                     f'{(H - 0.09)/2:.6g}" rgba="0.30 0.32 0.35 1" {vis}/>')
+    for x in (-L / 2, L / 2):
+        g.append(f'<geom type="cylinder" size="{t/2 + 0.012:.6g} {W/2:.6g}" pos="{x:.6g} 0 {H - t/2:.6g}" '
+                 f'quat="0.7071068 0.7071068 0 0" rgba="0.62 0.64 0.67 1" {vis}/>')
+    g.append(f'<geom type="box" size="0.02 {W/2 + 0.03:.6g} 0.02" pos="0 0 0.25" rgba="0.30 0.32 0.35 1" {vis}/>')
+    g.append(f'<geom name="{obj.id}/stop" type="box" size="{conveyor.STOP/2:.6g} {W/2:.6g} {conveyor.STOP_H/2:.6g}" '
+             f'pos="{L/2 - conveyor.STOP/2:.6g} 0 {H + conveyor.STOP_H/2:.6g}" rgba="0.98 0.75 0.15 1"/>')
+    xe = L / 2 - conveyor.STOP - 0.05                    # photo-eye just before the stop
+    for s in (-1, 1):
+        g.append(f'<geom type="box" size="0.012 0.012 0.03" pos="{xe:.6g} {s * (W/2 + 0.04):.6g} {H + 0.04:.6g}" '
+                 f'rgba="0.15 0.16 0.18 1" {vis}/>')
+    g.append(f'<geom type="cylinder" size="0.0025 {W/2 + 0.03:.6g}" pos="{xe:.6g} 0 {H + 0.04:.6g}" '
+             f'quat="0.7071068 0.7071068 0 0" rgba="0.95 0.2 0.2 0.55" {vis}/>')
+    # direction chevrons on the frame side so you can see which way it runs
+    for x in (-L / 4, L / 4):
+        for s in (-1, 1):
+            g.append(f'<geom type="box" size="0.035 0.002 0.012" pos="{x:.6g} {s * (W/2 + 0.061):.6g} {H - 0.04:.6g}" '
+                     f'euler="0 0.6 0" rgba="0.98 0.75 0.15 1" {vis}/>')
+            g.append(f'<geom type="box" size="0.035 0.002 0.012" pos="{x:.6g} {s * (W/2 + 0.061):.6g} {H - 0.06:.6g}" '
+                     f'euler="0 -0.6 0" rgba="0.98 0.75 0.15 1" {vis}/>')
+    return f'    <body name="{obj.id}" {_pose_attrs(obj)}>{"".join(g)}</body>'
+
+
+SIMPLE_BUILDERS = {"table": _table_xml, "pedestal": _pedestal_xml, "pallet": _pallet_xml,
+                   "conveyor": _conveyor_xml}
 
 
 @lru_cache(maxsize=8)
@@ -147,6 +190,8 @@ class BuildInfo:
     robot_gripper: dict[str, GripperBuild] = field(default_factory=dict)
     #: (robot id, part id) -> weld equality name (inactive until the tool grips that part)
     welds: dict[tuple[str, str], str] = field(default_factory=dict)
+    #: conveyor id -> the parts its feed brings (pre-built, parked until they are fed)
+    feeds: dict[str, list] = field(default_factory=dict)
 
 
 def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
@@ -160,6 +205,10 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         elif parts.is_part(obj):
             xml_objects.append(_part_xml(obj, mesh_assets))
             info.body_of[obj.id] = obj.id
+        if conveyor.is_conveyor(obj) and conveyor.feed(obj):
+            info.feeds[obj.id] = conveyor.pool(cell, obj)
+            for p in info.feeds[obj.id]:
+                xml_objects.append(_part_xml(p, mesh_assets))
     assets = "\n".join(f'    <mesh name={quoteattr(n)} file={quoteattr(f)} inertia="convex"/>'
                        for n, f in mesh_assets.items())
     xml = WORLD_TEMPLATE.format(name=quoteattr(cell.name), timestep=TIMESTEP, objects="\n".join(xml_objects),
@@ -195,8 +244,9 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         info.robot_tcp[obj.id] = prefix + "tcp"
 
     # one (inactive) weld per robot x movable part: switched on when the tool grips it
+    pool = [p for ps in info.feeds.values() for p in ps]
     for rid in info.robot_tool:
-        for obj in cell.objects.values():
+        for obj in [*cell.objects.values(), *pool]:
             if parts.is_part(obj) and obj.params.get("dynamic", True):
                 eq = spec.add_equality(name=f"grip/{rid}/{obj.id}", type=mujoco.mjtEq.mjEQ_WELD,
                                        objtype=mujoco.mjtObj.mjOBJ_BODY, name1=info.robot_tool[rid],

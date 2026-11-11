@@ -31,6 +31,8 @@ KIND_DEFAULTS: dict[str, dict[str, Any]] = {
     "table": {"size": [1.2, 0.8, 0.75], "color": [0.55, 0.57, 0.6, 1.0]},
     "pedestal": {"size": [0.4, 0.4, 0.6], "color": [0.25, 0.27, 0.3, 1.0]},
     "pallet": {"size": [1.2, 0.8, 0.144], "color": [0.72, 0.56, 0.38, 1.0]},
+    # see conveyor.py: parts flow along local +x to an end stop; "feed" = what it brings
+    "conveyor": {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": None, "color": [0.24, 0.26, 0.29, 1.0]},
 }
 
 

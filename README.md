@@ -1,7 +1,7 @@
 # Industrial Robot Cell Simulator
 
 A MuJoCo-based simulator for building UR robot cells for sales demos. The full
-plan is in [PLAN.md](PLAN.md). **Status: Phase 4 (grippers) done.**
+plan is in [PLAN.md](PLAN.md). **Status: Phase 5 (palletizing + conveyors) done.**
 
 ## Setup (Windows, Python 3.14)
 
@@ -61,6 +61,13 @@ opens a wizard: pick the tool direction, type and weight, then click the TCP on 
 side view. Custom grippers are kept in `%APPDATA%/CellSim/grippers`
 (`CELLSIM_GRIPPERS` overrides).
 
+Palletizing: drag a **conveyor** tile onto the floor (it brings cartons; drop any part tile on
+the belt to change what it brings). Parts queue at its end stop, where a photo-eye tells the
+robot one is ready. Add a pallet, then **Palletize…** (Program mode, or the pallet's Inspector):
+choose column / interlock / pinwheel, or drag boxes around in the layer editor, and set the layers.
+One Palletize card stacks the whole pallet. The run report gives boxes per hour, any time spent
+waiting for the conveyor, and every box that shifted, tipped or fell, with what to change.
+
 ## Connect Claude (MCP)
 
 Claude Code:
@@ -84,7 +91,7 @@ undoable. Otherwise the tools run the same engine headless (set
 `generate_pick_place`, `get_program`, `run_program`, `jog_tool`, `add_waypoint`,
 `edit_step`, `export_urscript` and more, plus parts: `add_part`, `import_part` (by file
 path), `set_grasp_point`, plus grippers: `mount_gripper`, `get_gripper`, `import_gripper`
-(45 tools).
+plus palletizing: `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet` (49 tools).
 
 ## Layout
 
@@ -100,6 +107,8 @@ cellsim/
             → mass, inertia, fitted collision, part library)
             grippers.py (gripper library, what fits what, grasp points, custom CAD
             grippers) · gripper_mjcf.py (gripper geometry + fingers on the flange)
+            conveyor.py (belt, feed, pick spot) · pallet_pattern.py (patterns, stack
+            order, stability checks)
   session.py   Cell + commands + engine, shared by app and headless
   api/      dispatch.py (one method table) · server.py (localhost WebSocket)
             backends.py (app vs headless)
@@ -109,6 +118,7 @@ cellsim/
             program_inspector.py · run_bar.py (Run controls + timeline)
             import_dialog.py (CAD import: preview, weight, click the grasp point)
             gripper_dialog.py (custom gripper wizard: click the TCP)
+            pallet_dialog.py (palletizing wizard + drag-and-drop layer editor)
   export/   web_bundle.py (.mjb + init.json for the browser)
   app.py    desktop entry point
 mcp_server.py   MCP tools for Claude (mm / deg / kg)

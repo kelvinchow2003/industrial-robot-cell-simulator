@@ -21,6 +21,7 @@ BLOCKS = [
     ("pick", "Pick", "grip a part — then click it"),
     ("place", "Place", "put it down — then click where"),
     ("wait", "Wait", "pause for a moment"),
+    ("palletize", "Palletize", "a whole pallet from a conveyor"),
 ]
 
 
@@ -69,6 +70,7 @@ class BlockTile(QFrame):
 
 class ProgramPanel(QFrame):
     pick_place = Signal()
+    palletize = Signal()
     block_requested = Signal(str, int)
     status = Signal(str)
 
@@ -92,6 +94,11 @@ class ProgramPanel(QFrame):
         big.setToolTip("Click a part, then click where it should go — the robot's steps are written for you")
         big.clicked.connect(self.pick_place.emit)
         col.addWidget(big)
+        pal = QPushButton("📦  Palletize…", objectName="ghost")
+        pal.setToolTip("Stack a whole pallet from a conveyor: pick a pattern and layers, the program is written "
+                       "for you")
+        pal.clicked.connect(self.palletize.emit)
+        col.addWidget(pal)
 
         col.addSpacing(4)
         col.addWidget(QLabel("BLOCKS · DRAG ONTO THE PROGRAM", objectName="section"))
@@ -167,9 +174,10 @@ class ProgramPanel(QFrame):
         if not self.approach.hasFocus():
             self.approach.setValue(s["approach"] * 1000)
         if rid:
-            L = planner.tool_length(cell.get(rid).params)
-            self.tool.setText(f"Tool: vacuum cup · TCP {L * 1000:.0f} mm from the flange "
-                              "(more grippers arrive in Phase 4)")
+            from ..sim import grippers
+            g = grippers.of_robot(cell.get(rid).params)
+            self.tool.setText(f"Gripper: {g.title} · TCP {g.length * 1000:.0f} mm from the flange "
+                              "(change it on the robot in Build mode)")
         self.setEnabled(rid is not None)
 
     def _speed_preview(self, v: int) -> None:

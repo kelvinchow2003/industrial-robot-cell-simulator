@@ -102,6 +102,23 @@ def _normalize_part(kind: str, params: dict) -> None:
         raise CommandError(str(e.args[0]) if e.args else str(e)) from None
 
 
+def _normalize_conveyor(kind: str, params: dict) -> None:
+    """A conveyor's feed may be given as a part key ("carton") or {"item", "turned", "count"}."""
+    if kind != "conveyor":
+        return
+    from . import conveyor
+    fd = params.get("feed")
+    try:
+        if isinstance(fd, str):
+            params["feed"] = conveyor.make_feed(fd)
+        elif isinstance(fd, dict) and "params" not in fd:
+            params["feed"] = conveyor.make_feed(fd.get("item", ""), bool(fd.get("turned")), fd.get("count"))
+        if not 0.02 <= float(params.get("speed", 0.3)) <= 2.0:
+            raise ValueError("Belt speed must be 20-2000 mm/s")
+    except (ValueError, KeyError) as e:
+        raise CommandError(str(e.args[0]) if e.args else str(e)) from None
+
+
 def _check_robot_model(params: dict) -> None:
     from .library import resolve_robot  # local import keeps cell/commands MuJoCo-free
     try:
@@ -146,6 +163,7 @@ class AddObject(Command):
         if kind == "robot":
             _check_robot_model(full)
         _normalize_part(kind, full)
+        _normalize_conveyor(kind, full)
         pos = _vec3(self.pos or [0, 0, 0], "pos")
         if self.on:
             try:
@@ -155,7 +173,7 @@ class AddObject(Command):
         oid = self._id or cell.new_id(kind)   # reuse id on redo
         self._id = oid
         name = self.object_name or _unique_name(cell, full["model"] if kind == "robot" else
-                                                (title or kind.capitalize()))
+                                                "Conveyor" if kind == "conveyor" else (title or kind.capitalize()))
         cell.objects[oid] = CellObject(oid, kind, name, Pose(pos, _vec3(self.rpy or [0, 0, 0], "rpy")), full)
         return {"id": oid, "name": name, "pos": pos}
 
@@ -368,6 +386,7 @@ class SetParams(Command):
             if obj.kind == "bottle" and "size" in new and "diameter" not in new:
                 merged["diameter"] = merged["size"][0]
             _normalize_part(obj.kind, merged)
+            _normalize_conveyor(obj.kind, merged)
             obj.params.clear()
             obj.params.update(merged)
             dz = snapping.top_z(obj) - old_top           # taller pedestal lifts its robot
@@ -610,7 +629,14 @@ class UpdateStep(_ProgramCommand):
         # always apply onto the original step so a merged drag is one clean edit
         orig = next(s for s in self._before[rid]["steps"] if s["id"] == self.step)
         st = copy.deepcopy(orig)
-        if st["type"] != "wait":
+        if st["type"] == "palletize":
+            if any(v is not None for v in (self.pos, self.rpy, self.world_pos, self.ref, self.motion, self.seconds)):
+                raise CommandError("A Palletize card has no waypoint to move — change its pattern with palletize(step=…)")
+            if self.speed is not None:
+                if not 0.05 <= float(self.speed) <= 1.0:
+                    raise CommandError("speed is a fraction between 0.05 and 1")
+                st["speed"] = float(self.speed)
+        elif st["type"] != "wait":
             if self.ref is not None:
                 new_ref = _ref(cell, self.ref)
                 try:
@@ -825,6 +851,146 @@ class GeneratePickPlace(_ProgramCommand):
 
     def label(self) -> str:
         return {"pick": "Pick", "place": "Place"}.get(self.half or "", "Pick & place")
+
+
+@register
+@dataclass
+class Palletize(_ProgramCommand):
+    name: ClassVar[str] = "palletize"
+    summary: ClassVar[str] = ("Build a whole pallet from a conveyor in one program card: the robot takes each part the "
+                              "conveyor `source` brings and stacks it on `pallet` in `pattern` (column | interlock | "
+                              "pinwheel | custom) for `layers` layers, `gap` (m) between boxes, up to `overhang` (m) "
+                              "over each pallet edge. custom: `layout` = [[x, y, yaw], ...] (m, rad, pallet frame, "
+                              "centre origin) for odd layers, `layout_even` for even ones (default: the same). "
+                              "`step` = an existing Palletize card to change instead. robot / source default to the "
+                              "only (or best-placed) one.")
+    structural: ClassVar[bool] = True              # the conveyor's pool of parts changes size
+    pallet: str | None = None
+    source: str | None = None
+    robot: str | None = None
+    pattern: str | None = None
+    layers: int | None = None
+    gap: float | None = None
+    overhang: float | None = None
+    layout: list | None = None
+    layout_even: list | None = None
+    speed: float | None = None
+    step: str | None = None
+    index: int | None = None
+    _before: dict | None = None
+    _sid: str | None = None
+    _robot_id: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import conveyor, grippers
+        from . import pallet_pattern as pp
+        from . import planner
+        from . import program as P
+        old = None
+        if self.step is not None:
+            try:
+                rid0, i0, old = P.find_step(cell, self.step)
+            except KeyError as e:
+                raise CommandError(str(e.args[0])) from None
+            if old["type"] != "palletize":
+                raise CommandError(f"Step {self.step} is a {old['type']} step, not a Palletize card")
+        pallet_id = self.pallet or (old or {}).get("pallet")
+        if pallet_id is None:
+            pals = [o for o in cell.objects.values() if o.kind == "pallet"]
+            if len(pals) != 1:
+                raise CommandError("Which pallet? " + (f"Give pallet= one of {[p.id for p in pals]}" if pals
+                                                       else "Add a pallet first"))
+            pallet_id = pals[0].id
+        try:
+            pal = cell.get(pallet_id)
+        except KeyError as e:
+            raise CommandError(str(e)) from None
+        if pal.kind not in ("pallet", "table"):
+            raise CommandError(f"{pal.name} is a {pal.kind} — stack onto a pallet (or a table)")
+        source = self.source or (old or {}).get("source")
+        if source is None:
+            convs = [o for o in cell.objects.values() if conveyor.is_conveyor(o) and conveyor.feed(o)]
+            if len(convs) != 1:
+                raise CommandError("Which conveyor brings the boxes? " + (
+                    f"Give source= one of {[c.id for c in convs]}" if convs else
+                    "Add a conveyor and drop a carton on it"))
+            source = convs[0].id
+        try:
+            src = cell.get(source)
+        except KeyError as e:
+            raise CommandError(str(e)) from None
+        if not conveyor.is_conveyor(src):
+            raise CommandError(f"{src.name} is a {src.kind} — the boxes come from a conveyor")
+        if conveyor.feed(src) is None:
+            raise CommandError(f"{src.name} has nothing to bring — drop a part on it (or set its feed)")
+        spec = {**pp.DEFAULT_SPEC, **((old or {}).get("pattern") or {})}
+        if self.pattern is not None:
+            if self.pattern not in pp.PATTERNS:
+                raise CommandError(f"Unknown pattern '{self.pattern}'. Known: {', '.join(pp.PATTERNS)}")
+            spec["pattern"] = self.pattern
+        if self.layout is not None:
+            spec["pattern"] = "custom"
+            spec["a"] = [[float(v) for v in c][:3] + [0.0] * (3 - len(c)) for c in self.layout]
+            spec["b"] = None
+        if self.layout_even is not None:
+            spec["b"] = [[float(v) for v in c][:3] + [0.0] * (3 - len(c)) for c in self.layout_even]
+        if spec["pattern"] == "custom" and not spec.get("a"):
+            if old is None or not (old.get("pattern") or {}).get("a"):
+                # start the editor from what the pattern was (or interlock)
+                base = (old or {}).get("pattern") or pp.DEFAULT_SPEC
+                a, b = pp.layouts(pal.params["size"][:2], conveyor.feed(src)["params"]["size"],
+                                  {**base, "pattern": base.get("pattern") if base.get("pattern") != "custom"
+                                   else "interlock"})
+                spec["a"], spec["b"] = [list(c) for c in a], [list(c) for c in b]
+        if spec["pattern"] != "custom":
+            spec.pop("a", None)
+            spec.pop("b", None)
+        for k, v in (("layers", self.layers), ("gap", self.gap), ("overhang", self.overhang)):
+            if v is not None:
+                spec[k] = int(v) if k == "layers" else float(v)
+        if not 1 <= int(spec["layers"]) <= 40:
+            raise CommandError("layers must be 1-40")
+        if not 0 <= float(spec["gap"]) <= 0.2:
+            raise CommandError("gap must be 0-200 mm")
+        if not -0.1 <= float(spec["overhang"]) <= 0.15:
+            raise CommandError("overhang must be -100 to 150 mm")
+        fd = conveyor.feed(src)
+        try:
+            info = pp.describe(pal.params["size"][:2], fd["params"]["size"], spec, fd["params"].get("mass"))
+        except ValueError as e:
+            raise CommandError(str(e.args[0])) from None
+        if info["boxes"] == 0:
+            raise CommandError(f"No {fd['title']} fits on {pal.name} with this pattern")
+        if old is not None:
+            rob = _robot(cell, rid0)
+        elif self.robot is None and self._robot_id is None:
+            self._robot_id = planner.nearest_robot(cell, [pal.pose.pos, conveyor.pick_world(src)[:3, 3]])
+            if self._robot_id is None:
+                raise CommandError("Add a robot first")
+            rob = _robot(cell, self._robot_id)
+        else:
+            rob = _robot(cell, self.robot or self._robot_id)
+        why = grippers.cant_grip(grippers.of_robot(rob.params), conveyor.next_part(src))
+        if why:
+            raise CommandError(f"{rob.name}'s gripper can't take these: {why}")
+        self._snap(cell)
+        if old is not None:
+            st = P.find_step(cell, self.step)[2]
+            st.update(source=src.id, pallet=pal.id, pattern=spec)
+            if self.speed is not None:
+                st["speed"] = float(self.speed)
+            sid = st["id"]
+        else:
+            prog = P.program_of(cell, rob.id, create=True)
+            self._sid = self._sid or P.new_step_id(cell)
+            st = P.make_step("palletize", self._sid, source=src.id, pallet=pal.id, pattern=spec,
+                             speed=self.speed if self.speed is not None else 1.0)
+            _insert(prog, st, self.index)
+            sid = self._sid
+        return {"step": sid, "robot": rob.id, "pallet": pal.id, "source": src.id, **info}
+
+    def label(self) -> str:
+        return "Palletize" if self.step is None else "Change pallet pattern"
 
 
 @register
