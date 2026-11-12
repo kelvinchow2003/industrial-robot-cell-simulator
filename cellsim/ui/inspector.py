@@ -21,7 +21,7 @@ from ..sim.library import ITEMS, ROBOTS, load_parts
 
 KIND_LABEL = {"robot": "Robot", "box": "Carton", "bottle": "Bottle / can", "tray": "Multi-pack", "bag": "Sack",
               "mesh": "CAD part", "table": "Table", "pedestal": "Pedestal", "pallet": "Pallet",
-              "conveyor": "Conveyor"}
+              "conveyor": "Conveyor", "camera": "Camera"}
 
 
 class NumberField(QLineEdit):
@@ -201,6 +201,8 @@ class Inspector(QFrame):
             self._fields["specs"] = QLabel(objectName="subtle")
             self.col.addWidget(self._fields["specs"])
             self._build_gripper()
+        elif obj.kind == "camera":
+            pass
         else:
             self._section("Size")
             if obj.kind == "bottle":
@@ -255,6 +257,8 @@ class Inspector(QFrame):
 
         if obj.kind == "conveyor":
             self._build_conveyor()
+        if obj.kind == "camera":
+            self._build_camera()
         if obj.kind in ("pallet", "table"):
             self._build_pallet(obj)
 
@@ -328,6 +332,44 @@ class Inspector(QFrame):
         self._fields["feed_lbl"].setWordWrap(True)
         self.col.addWidget(self._fields["feed_lbl"])
 
+    def _build_camera(self) -> None:
+        """A camera: where it looks, its height and lens, and what it sees right now."""
+        self._section("Camera")
+        aim = QComboBox()
+        aim.setToolTip("Where the camera points")
+        aim.activated.connect(lambda i: self._commit_params({"aim": aim.itemData(i)}))
+        self._fields["aim"] = aim
+        self._row(("Looks at", aim))
+        h, fov = _spin(200, 6000, 0, " mm", 50), _spin(20, 120, 0, "°", 5)
+        h.editingFinished.connect(lambda: self._commit_pos(2, h.value()))
+        fov.editingFinished.connect(lambda: self._commit_params({"fov": fov.value()}))
+        self._fields.update(cam_h=h, fov=fov)
+        self._row(("Height", h), ("Field of view", fov))
+        prev = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        prev.setMinimumHeight(200)
+        prev.setStyleSheet("background:#f4f6f8; border-radius:6px;")
+        self._fields["cam_view"] = prev
+        self.col.addWidget(prev)
+        hint = QLabel("What it sees — numbers on parts, letters on places, as the AI gets it. "
+                      "Use it in Program → AI pick.", objectName="subtle")
+        hint.setWordWrap(True)
+        self.col.addWidget(hint)
+
+    def _camera_preview(self, obj) -> None:
+        from PySide6.QtGui import QImage, QPixmap
+        from ..sim import vision
+        w = self._fields.get("cam_view")
+        if w is None:
+            return
+        try:
+            mk = vision.marked(self.session.engine, obj.id, 400, 300)
+        except Exception as e:  # noqa: BLE001 - a preview must never break the Inspector
+            w.setText(f"(no preview: {e})")
+            return
+        img = mk.image
+        q = QImage(img.copy().data, img.shape[1], img.shape[0], 3 * img.shape[1], QImage.Format.Format_RGB888).copy()
+        w.setPixmap(QPixmap.fromImage(q).scaledToWidth(262, Qt.TransformationMode.SmoothTransformation))
+
     def _commit_feed(self, item: str | None = None, turned: bool | None = None) -> None:
         obj = self.session.cell.objects.get(self.oid)
         if obj is None:
@@ -398,6 +440,11 @@ class Inspector(QFrame):
         self._fields["grip_lbl"] = QLabel(objectName="subtle")
         self._fields["grip_lbl"].setWordWrap(True)
         self.col.addWidget(self._fields["grip_lbl"])
+        wc = QCheckBox("Wrist camera (for AI picks)")
+        wc.setToolTip("A camera beside the gripper, looking along the tool")
+        wc.toggled.connect(lambda v: self._commit_params({"wrist_camera": bool(v)}))
+        self._fields["wrist_camera"] = wc
+        self.col.addWidget(wc)
         imp = QPushButton("⤓  Custom gripper from CAD…", objectName="ghost")
         imp.setToolTip("STEP, STL or OBJ: set the TCP, type and weight, then it's in the library")
         imp.clicked.connect(lambda: self.gripper_import_requested.emit(self.oid or ""))
@@ -456,6 +503,7 @@ class Inspector(QFrame):
             self._set("specs", f"Payload {e.payload_kg:g} kg  ·  Reach {e.reach_m * 1000:.0f} mm")
             g, cfg = grippers.of_robot(obj.params), grippers.config(obj.params)
             self._set("gripper", g.key)
+            self._set("wrist_camera", bool(obj.params.get("wrist_camera")))
             for k in grippers.MODES:
                 w = self._fields.get("mode_" + k)
                 if w is not None:
@@ -492,6 +540,22 @@ class Inspector(QFrame):
                 self._set("mass", p.get("mass", 1.0))
                 self._set("material", p.get("material") or parts.DEFAULT_MATERIAL[obj.kind])
                 self._set("dynamic", p.get("dynamic", True))
+            if obj.kind == "camera":
+                aim = self._fields.get("aim")
+                if aim is not None and not aim.hasFocus():
+                    aim.blockSignals(True)
+                    aim.clear()
+                    aim.addItem("Straight down", None)
+                    aim.addItem("The middle of the cell", "auto")
+                    for o in cell.objects.values():
+                        if o.kind not in ("camera", "robot"):
+                            aim.addItem(o.name, o.id)
+                    i = aim.findData(p.get("aim"))
+                    aim.setCurrentIndex(i if i >= 0 else 0)
+                    aim.blockSignals(False)
+                self._set("cam_h", obj.pose.pos[2] * 1000)
+                self._set("fov", float(p.get("fov", 58)))
+                self._camera_preview(obj)
             if obj.kind == "conveyor":
                 fd = conveyor.feed(obj)
                 self._set("feed", (fd or {}).get("item", ""))

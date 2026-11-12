@@ -12,3 +12,4 @@ fast-simplification      # mesh decimation for robot assets
 cadquery-ocp==8.0.1.1.0  # STEP import (Phase 3)
 coacd==1.0.14            # convex decomposition (Phase 3)
 pytest==9.2.0
+anthropic==2.8.0        # Claude vision planner for AI picks (needs ANTHROPIC_API_KEY or `ant auth login`)

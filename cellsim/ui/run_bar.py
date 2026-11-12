@@ -10,8 +10,8 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
 
 from ..sim import program as P
 
-SEG = {"move": "#cfe0fb", "pick": "#bfe8d2", "place": "#f6c9c9", "wait": "#e5e8ec", "palletize": "#ffe6bd"}
-SEG_EDGE = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12"}
+SEG = {"move": "#cfe0fb", "pick": "#bfe8d2", "place": "#f6c9c9", "wait": "#e5e8ec", "palletize": "#ffe6bd", "ai_pick": "#e4dcff"}
+SEG_EDGE = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12", "ai_pick": "#6d4fd6"}
 LANE_LABEL_W = 84
 
 

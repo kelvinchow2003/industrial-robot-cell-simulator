@@ -66,7 +66,7 @@ class LibraryItem:
     key: str                 # stable id used by the UI drag payload and MCP
     title: str
     subtitle: str
-    category: str            # Robots | Grippers | Stands | Pallets | Conveyors | Parts
+    category: str            # Robots | Grippers | Stands | Pallets | Conveyors | Cameras | Parts
     kind: str
     params: dict[str, Any] = field(default_factory=dict)
     thumb: str | None = None    # image path for items not in assets/thumbnails (imported CAD parts)
@@ -107,6 +107,10 @@ ITEMS: list[LibraryItem] = [
                 {"size": [3.0, 0.6, 0.75], "speed": 0.3, "feed": "carton"}),
     LibraryItem("conveyor_empty", "Conveyor (empty)", "Drop a part on it", "Conveyors", "conveyor",
                 {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": None}),
+    LibraryItem("overhead_camera", "Overhead camera", "Looks straight down", "Cameras", "camera",
+                {"aim": None, "mount_height": 2.0, "fov": 58.0}),
+    LibraryItem("side_camera", "Side camera", "Aims at the cell", "Cameras", "camera",
+                {"aim": "auto", "mount_height": 1.6, "fov": 58.0}),
     LibraryItem("carton", "Carton", "400×300×250 · 8 kg", "Parts", "box",
                 {"size": [0.4, 0.3, 0.25], "mass": 8.0}),
     LibraryItem("small_box", "Small box", "250×200×180 · 2.5 kg", "Parts", "box",
@@ -157,4 +161,4 @@ def register(item: LibraryItem) -> None:
     else:
         ITEMS.append(item)
     ITEMS_BY_KEY[item.key] = item
-CATEGORIES = ["Robots", "Grippers", "Stands", "Pallets", "Conveyors", "Parts"]
+CATEGORIES = ["Robots", "Grippers", "Stands", "Pallets", "Conveyors", "Cameras", "Parts"]

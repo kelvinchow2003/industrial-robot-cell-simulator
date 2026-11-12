@@ -165,6 +165,8 @@ class AddObject(Command):
         _normalize_part(kind, full)
         _normalize_conveyor(kind, full)
         pos = _vec3(self.pos or [0, 0, 0], "pos")
+        if kind == "camera" and abs(pos[2]) < 1e-9 and not self.on:
+            pos[2] = float(full.get("mount_height", 2.0))      # dropped on the floor: it hangs at its mount height
         if self.on:
             try:
                 pos = snapping.place_on(cell, self.on, kind, full, pos[:2] if self.pos else None)
@@ -173,7 +175,8 @@ class AddObject(Command):
         oid = self._id or cell.new_id(kind)   # reuse id on redo
         self._id = oid
         name = self.object_name or _unique_name(cell, full["model"] if kind == "robot" else
-                                                "Conveyor" if kind == "conveyor" else (title or kind.capitalize()))
+                                                "Conveyor" if kind == "conveyor" else
+                                                "Camera" if kind == "camera" else (title or kind.capitalize()))
         cell.objects[oid] = CellObject(oid, kind, name, Pose(pos, _vec3(self.rpy or [0, 0, 0], "rpy")), full)
         return {"id": oid, "name": name, "pos": pos}
 
@@ -629,9 +632,11 @@ class UpdateStep(_ProgramCommand):
         # always apply onto the original step so a merged drag is one clean edit
         orig = next(s for s in self._before[rid]["steps"] if s["id"] == self.step)
         st = copy.deepcopy(orig)
-        if st["type"] == "palletize":
+        if st["type"] in ("palletize", "ai_pick"):
             if any(v is not None for v in (self.pos, self.rpy, self.world_pos, self.ref, self.motion, self.seconds)):
-                raise CommandError("A Palletize card has no waypoint to move — change its pattern with palletize(step=…)")
+                raise CommandError("A Palletize card has no waypoint to move — change its pattern with palletize(step=…)"
+                                   if st["type"] == "palletize" else
+                                   "An AI pick card has no waypoint to move — ask it again, or change the instruction")
             if self.speed is not None:
                 if not 0.05 <= float(self.speed) <= 1.0:
                     raise CommandError("speed is a fraction between 0.05 and 1")
@@ -991,6 +996,61 @@ class Palletize(_ProgramCommand):
 
     def label(self) -> str:
         return "Palletize" if self.step is None else "Change pallet pattern"
+
+
+@register
+@dataclass
+class AddAiPick(_ProgramCommand):
+    name: ClassVar[str] = "ai_pick"
+    summary: ClassVar[str] = ("Add (or with `step`, update) an AI pick card: `instruction` (\"pick the red can and put "
+                              "it on the pallet\") and the AI's `decision` {part, target, place_xy?, reason, planner, "
+                              "model, camera}. The API's ai_pick method looks through a camera and fills the decision "
+                              "for you; this command just records it.")
+    robot: str | None = None
+    instruction: str = ""
+    decision: dict | None = None
+    speed: float | None = None
+    step: str | None = None
+    index: int | None = None
+    _before: dict | None = None
+    _sid: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import parts
+        from . import program as P
+        d = self.decision
+        if d is not None:
+            if not isinstance(d, dict) or "part" not in d or "target" not in d:
+                raise CommandError("decision needs at least part and target")
+            if d["target"] not in cell.objects:
+                raise CommandError(f"No place '{d['target']}' in the cell")
+            if d["part"] in cell.objects and not parts.is_part(cell.objects[d["part"]]):
+                raise CommandError(f"'{d['part']}' isn't a part")
+        self._snap(cell)
+        if self.step is not None:
+            try:
+                _, _, st = P.find_step(cell, self.step)
+            except KeyError as e:
+                raise CommandError(str(e.args[0])) from None
+            if st["type"] != "ai_pick":
+                raise CommandError(f"Step {self.step} is a {st['type']} step, not an AI pick card")
+            if self.instruction:
+                st["instruction"] = self.instruction
+            if d is not None:
+                st["decision"] = copy.deepcopy(d)
+            if self.speed is not None:
+                st["speed"] = float(self.speed)
+            return {"step": st["id"], "summary": P.ai_summary(cell, st)}
+        rob = _robot(cell, self.robot)
+        prog = P.program_of(cell, rob.id, create=True)
+        self._sid = self._sid or P.new_step_id(cell)
+        st = P.make_step("ai_pick", self._sid, instruction=self.instruction, decision=copy.deepcopy(d),
+                         speed=self.speed if self.speed is not None else 1.0)
+        i = _insert(prog, st, self.index)
+        return {"step": self._sid, "robot": rob.id, "index": i, "summary": P.ai_summary(cell, st)}
+
+    def label(self) -> str:
+        return "AI pick"
 
 
 @register

@@ -17,7 +17,7 @@ from xml.sax.saxutils import quoteattr
 import mujoco
 import numpy as np
 
-from . import conveyor, parts
+from . import cameras, conveyor, parts
 from .cell import Cell, CellObject
 from .gripper_mjcf import GripperBuild, add_gripper
 from .library import ROBOTS
@@ -163,6 +163,21 @@ def _conveyor_xml(obj: CellObject) -> str:
     return f'    <body name="{obj.id}" {_pose_attrs(obj)}>{"".join(g)}</body>'
 
 
+def _camera_xml(cell: Cell, obj: CellObject) -> str:
+    """A small camera: housing behind the lens, the lens looking along the body's -z (looks only)."""
+    R = cameras.rotation(cell, obj)
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, R.flatten())
+    vis = 'contype="0" conaffinity="0" group="1"'
+    fov = float(obj.params.get("fov", cameras.DEFAULT_FOV))
+    return (f'    <body name="{obj.id}" pos="{_f(obj.pose.pos)}" quat="{_f(q)}">'
+            f'<camera name="{obj.id}/cam" fovy="{fov:.4g}"/>'
+            f'<geom type="box" size="0.045 0.035 0.03" pos="0 0 0.045" rgba="{_rgba(obj)}" {vis}/>'
+            f'<geom type="cylinder" size="0.022 0.012" pos="0 0 0.006" rgba="0.05 0.05 0.06 1" {vis}/>'
+            f'<geom type="cylinder" size="0.016 0.002" pos="0 0 -0.006" rgba="0.25 0.45 0.85 0.9" {vis}/>'
+            f'</body>')
+
+
 SIMPLE_BUILDERS = {"table": _table_xml, "pedestal": _pedestal_xml, "pallet": _pallet_xml,
                    "conveyor": _conveyor_xml}
 
@@ -205,6 +220,9 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         elif parts.is_part(obj):
             xml_objects.append(_part_xml(obj, mesh_assets))
             info.body_of[obj.id] = obj.id
+        if cameras.is_camera(obj):
+            xml_objects.append(_camera_xml(cell, obj))
+            info.body_of[obj.id] = obj.id
         if conveyor.is_conveyor(obj) and conveyor.feed(obj):
             info.feeds[obj.id] = conveyor.pool(cell, obj)
             for p in info.feeds[obj.id]:
@@ -230,6 +248,15 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         joint_names = [j.name for j in child.joints]       # arm only: read BEFORE the gripper is added,
         actuator_names = [a.name for a in child.actuators]  # and before attach renames them in place
         gb = add_gripper(child, obj.params)
+        if obj.params.get("wrist_camera"):                      # beside the gripper, looking at the TCP
+            from .grippers import of_robot
+            p, R = cameras.wrist_rotation(of_robot(obj.params).length)
+            q = np.zeros(4)
+            mujoco.mju_mat2Quat(q, R.flatten())
+            tool = child.body("tool")
+            tool.add_camera(name="wrist_cam", pos=p, quat=q, fovy=70.0)
+            tool.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.022, 0.018, 0.015], pos=p + R[:, 2] * 0.016,
+                          quat=q, rgba=[0.13, 0.14, 0.16, 1], contype=0, conaffinity=0, group=1, mass=0)
         spec.attach(child, prefix=prefix, frame=frame)
         gb.fingers = [prefix + n for n in gb.fingers]
         gb.finger_joints = [prefix + n for n in gb.finger_joints]

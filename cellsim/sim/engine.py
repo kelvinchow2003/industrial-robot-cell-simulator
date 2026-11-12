@@ -12,7 +12,7 @@ import time
 import mujoco
 import numpy as np
 
-from . import conveyor
+from . import cameras, conveyor
 from . import grippers as G
 from . import parts
 from .cell import Cell, CellObject
@@ -433,13 +433,17 @@ class Engine:
     def sync_poses(self, only: str | None = None) -> None:
         """Push Cell poses into the compiled model/data."""
         for oid, body_name in self.info.body_of.items():
-            if only and oid != only:
+            if only and oid != only and not (self.cell.objects.get(oid) is not None
+                                             and self.cell.objects[oid].kind == "camera"):
                 continue
             obj = self.cell.objects.get(oid)
             if obj is None:
                 continue
             bid = _id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
             pos, quat = np.array(obj.pose.pos, float), rpy_to_quat(obj.pose.rpy)
+            if obj.kind == "camera":                              # aimed cameras re-aim when things move
+                quat = np.zeros(4)
+                mujoco.mju_mat2Quat(quat, cameras.rotation(self.cell, obj).flatten())
             if oid in self.info.robot_base_local:
                 pos, quat = compose(pos, quat, *self.info.robot_base_local[oid])
             jnt = self.model.body_jntadr[bid]

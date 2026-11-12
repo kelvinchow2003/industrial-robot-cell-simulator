@@ -143,6 +143,8 @@ class MainWindow(QMainWindow):
 
         self.program_panel.pick_place.connect(lambda: self.program_view.start_flow("pickplace"))
         self.program_panel.palletize.connect(lambda: self.open_palletize())
+        self.program_panel.ai_pick.connect(lambda: self.open_ai_pick())
+        self.program_inspector.ai_pick_requested.connect(lambda sid: self.open_ai_pick(sid))
         self.program_inspector.palletize_requested.connect(self.open_palletize)
         self.program_panel.block_requested.connect(self._on_block)
         self.strip.block_requested.connect(self._on_block)
@@ -399,6 +401,8 @@ class MainWindow(QMainWindow):
             self.program_view.start_flow(kind, index)
         elif kind == "palletize":
             self.open_palletize()
+        elif kind == "ai_pick":
+            self.open_ai_pick(index=index)
         elif kind == "wait":
             try:
                 res = self.session.stack.run("add_step", {"robot": rid, "type": "wait", "seconds": 1.0,
@@ -476,6 +480,31 @@ class MainWindow(QMainWindow):
         else:
             msg += "  ·  press ▶ in Run mode to watch it"
         self._hint(msg)
+        return res["step"]
+
+    def open_ai_pick(self, step: str = "", index: int | None = None) -> str | None:
+        """The AI pick dialog: say what to pick, the vision AI decides, the card is added (or updated)."""
+        from .ui.ai_pick_dialog import AiPickDialog
+        rid = self.pstate.robot or (self.session.cell.robots()[0].id if self.session.cell.robots() else None)
+        if rid is None:
+            self._hint("Add a robot first")
+            return None
+        dlg = AiPickDialog(self.session, rid, step, self)
+        if dlg.exec() != AiPickDialog.DialogCode.Accepted or dlg.result_ is None:
+            return None
+        res = dlg.result_
+        if index is not None and not step:
+            try:
+                self.session.stack.run("move_step", {"step": res["step"], "index": index})
+            except CommandError:
+                pass
+        self.pstate.set_step(res["step"])
+        if self.mode != "Program":
+            self.set_mode("Program")
+        plan = self.session.plan(rid)
+        sp = plan.step(res["step"]) if plan else None
+        self._hint(f"AI pick: {res['summary']}" + (f"  ·  ⚠ {sp.reason}" if sp is not None and sp.level != "ok"
+                                                    else "  ·  press ▶ in Run mode to watch it"))
         return res["step"]
 
     def import_gripper(self, robot: str | None = None, path: str | None = None) -> str | None:
@@ -1150,6 +1179,68 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
         vp.repaint()
         shot("28_palletize_done.png")
 
+    def step_ai_pick():
+        """Phase 6a: an overhead camera tile dropped over the table, its live view in the
+        Inspector, the robot's wrist camera, the AI pick dialog (offline planner: the red can
+        onto table 2), the card in Program mode, and the run."""
+        from .ui.ai_pick_dialog import AiPickDialog
+        st6: dict = {}
+        stats["ai_pick"] = st6
+        win.set_mode("Build")
+        run = s.stack.run
+        run("new_cell", {"name": "AI pick demo"})
+        ped = run("add_object", {"item": "pedestal"})["id"]
+        rid = run("add_object", {"item": "ur10e", "on": ped})["id"]
+        run("mount_gripper", {"robot": rid, "gripper": "robotiq_2f85"})
+        t1 = run("add_object", {"item": "table", "pos": [0.75, 0, 0]})["id"]
+        for x, y, col in [(0.6, 0.2, None), (0.85, -0.2, [0.85, 0.15, 0.15, 1]), (0.95, 0.2, [0.2, 0.4, 0.85, 1])]:
+            run("add_object", {"item": "can", "on": t1, "pos": [x, y, 0], **({"params": {"color": col}} if col else {})})
+        run("add_object", {"item": "small_box", "on": t1, "pos": [0.75, -0.05, 0]})
+        run("add_object", {"item": "table", "pos": [0, 0.95, 0], "rpy": [0, 0, 1.5708]})
+        vp.cam.lookat[:] = [0.6, 0.3, 0.0]
+        vp.cam.distance, vp.cam.azimuth, vp.cam.elevation = 4.5, 120, -70
+        vp.repaint()
+        x, y = vp.world_to_widget([0.6, 0.3, 0.0])
+        vp.preview_drop("overhead_camera", x, y)
+        cam = vp.commit_drop()
+        c = s.cell.get(cam)
+        st6["camera"] = {"id": cam, "pos_mm": [round(v * 1000) for v in c.pose.pos]}
+        run("set_params", {"id": cam, "params": {"fov": 64}})
+        run("set_params", {"id": rid, "params": {"wrist_camera": True}})
+        vp.set_selected(cam)
+        vp.frame()
+        vp.repaint()
+        shot("29_camera_inspector.png")
+        st6["inspector_preview"] = bool(win.inspector._fields.get("cam_view") is not None
+                                        and win.inspector._fields["cam_view"].pixmap() is not None
+                                        and not win.inspector._fields["cam_view"].pixmap().isNull())
+        dlg = AiPickDialog(s, rid, "", win)
+        dlg.resize(1180, 640)
+        dlg.show()
+        QApplication.processEvents()
+        dlg.text.setText("pick the red can and put it on table 2")
+        dlg.planner.setCurrentIndex(dlg.planner.findData("offline"))
+        dlg._look()
+        QApplication.processEvents()
+        st6["answer"] = dlg.answer.text()
+        dlg.grab().save(str(out / "30_ai_pick_dialog.png"))
+        dlg._accept()
+        res = dlg.result_
+        st6["card"] = res
+        win.pstate.set_robot(rid)
+        win.pstate.set_step(res["step"])
+        win.set_mode("Program")
+        vp.repaint()
+        shot("31_ai_pick_program.png")
+        plan = s.plan(rid)
+        st6["plan"] = {"level": plan.level, "cycle_s": round(plan.duration, 1)}
+        rep = s.run_headless()
+        st6["run"] = {"events": [e["event"] for e in rep["events"]], "knocked": rep["knocked_parts"],
+                      "red_at_mm": next(p["pos_mm"] for p in rep["parts"] if p["name"] == "Can 2")}
+        win.set_mode("Run")
+        vp.repaint()
+        shot("32_ai_pick_done.png")
+
     def step_present():
         vp.frame()
         win.set_mode("Present")
@@ -1201,6 +1292,7 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
             (800, guard(step_tool_drag)), (800, guard(step_run)), (2500, guard(step_run_mid)),
             (9000, guard(step_run_end)),
             (800, guard(step_parts)), (800, guard(step_grippers)), (800, guard(step_palletizing)),
+            (800, guard(step_ai_pick)),
             (800, guard(step_present)), (2500, step_finish)]
 
     def chain(i=0):

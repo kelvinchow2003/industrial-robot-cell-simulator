@@ -22,6 +22,7 @@ BLOCKS = [
     ("place", "Place", "put it down — then click where"),
     ("wait", "Wait", "pause for a moment"),
     ("palletize", "Palletize", "a whole pallet from a conveyor"),
+    ("ai_pick", "AI pick", "say what to pick — a vision AI decides"),
 ]
 
 
@@ -71,6 +72,7 @@ class BlockTile(QFrame):
 class ProgramPanel(QFrame):
     pick_place = Signal()
     palletize = Signal()
+    ai_pick = Signal()
     block_requested = Signal(str, int)
     status = Signal(str)
 
@@ -98,7 +100,15 @@ class ProgramPanel(QFrame):
         pal.setToolTip("Stack a whole pallet from a conveyor: pick a pattern and layers, the program is written "
                        "for you")
         pal.clicked.connect(self.palletize.emit)
-        col.addWidget(pal)
+        ai = QPushButton("🤖  AI pick…", objectName="ghost")
+        ai.setToolTip("Say what to pick (\"the red can onto the pallet\") — a vision AI looks through a camera "
+                      "and decides; the robot's moves are planned from that")
+        ai.clicked.connect(self.ai_pick.emit)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(pal)
+        row.addWidget(ai)
+        col.addLayout(row)
 
         col.addSpacing(4)
         col.addWidget(QLabel("BLOCKS · DRAG ONTO THE PROGRAM", objectName="section"))

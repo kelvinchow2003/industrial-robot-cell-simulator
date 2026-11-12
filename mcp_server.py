@@ -53,7 +53,11 @@ server = MCPServer(
         "(column / interlock / pinwheel, or your own layout). preview_pallet compares patterns without "
         "changing anything. run_program reports boxes placed, boxes per hour and any box that shifted, "
         "tipped or fell, with what to change. A good layout: robot on a pedestal, conveyor end and pallet "
-        "each 0.7-1.1 m from the robot base, about 90° apart."),
+        "each 0.7-1.1 m from the robot base, about 90° apart. "
+        "AI picking: add_camera (overhead / side, or a robot's wrist camera) and ai_pick(\"pick the red can and "
+        "put it on the pallet\") — a vision planner looks through the camera and the robot's pick & place is "
+        "planned from its choice. You can be the planner yourself: get_camera_image shows numbered parts and "
+        "lettered places; then call ai_pick with part= and target=."),
 )
 
 _backend: AppBackend | HeadlessBackend | None = None
@@ -213,10 +217,10 @@ def duplicate_object(id: str, dx_mm: float | None = None, dy_mm: float | None = 
 def set_object(id: str, name: str | None = None, length_mm: float | None = None, width_mm: float | None = None,
                height_mm: float | None = None, mass_kg: float | None = None, dynamic: bool | None = None,
                material: str | None = None, diameter_mm: float | None = None, rows: int | None = None,
-               cols: int | None = None) -> dict:
-    """Change an object's name, size (mm), or a part's weight / material / physics — like editing the
-    Inspector. Bottles take diameter_mm; trays take rows / cols. Making a pedestal taller lifts the
-    robot on it."""
+               cols: int | None = None, color_hex: str | None = None) -> dict:
+    """Change an object's name, size (mm), colour (color_hex like "#d92626"; "" = back to the material's
+    colour), or a part's weight / material / physics — like editing the Inspector. Bottles take
+    diameter_mm; trays take rows / cols. Making a pedestal taller lifts the robot on it."""
     _, cell = _raw("get_cell", {})
     obj = next((o for o in cell["objects"] if o["id"] == id), None)
     if obj is None:
@@ -241,6 +245,11 @@ def set_object(id: str, name: str | None = None, length_mm: float | None = None,
     for k, v in (("rows", rows), ("cols", cols)):
         if v is not None:
             params[k] = v
+    if color_hex is not None:
+        h = color_hex.strip().lstrip("#")
+        if h and (len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h)):
+            raise ToolError("color_hex must look like #d92626")
+        params["color"] = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)] + [1.0] if h else None
     args: dict = {"id": id, "params": params}
     if name:
         args["name"] = name
@@ -519,6 +528,59 @@ def preview_pallet(pallet: str | None = None, source: str | None = None, part: s
     if layout_mm is not None:
         args["layout"] = _layout(layout_mm)
     return _call("preview_pallet", **args)
+
+
+# ---------------------------------------------------------------- cameras + AI pick (Phase 6a)
+@server.tool()
+def add_camera(kind: str = "overhead", x_mm: float = 0, y_mm: float = 0, z_mm: float | None = None,
+               aim_at: str | None = None, fov_deg: float = 58, name: str | None = None) -> dict:
+    """Add a camera that an AI can look through. kind 'overhead' looks straight down from z_mm (default
+    2000); 'side' (default 1600 high) aims at the middle of the cell, or at object `aim_at`.
+    For a camera on the robot's wrist use set_wrist_camera instead."""
+    k = kind.strip().lower()
+    if k not in ("overhead", "side"):
+        raise ToolError("kind must be 'overhead' or 'side'")
+    params: dict = {"fov": fov_deg, "aim": aim_at if aim_at else (None if k == "overhead" else "auto")}
+    if z_mm is not None:
+        params["mount_height"] = z_mm / 1000
+    return _add(None, x_mm, y_mm, 0, 0, params, name, item=f"{k}_camera")
+
+
+@server.tool()
+def set_wrist_camera(on: bool = True, robot: str | None = None) -> dict:
+    """Mount (or remove) a camera on the robot's wrist, beside the gripper, looking along the tool."""
+    b = _b()
+    rid = robot or next((o["id"] for o in b.call("get_state", {})["objects"] if o["kind"] == "robot"), None)
+    if rid is None:
+        raise ToolError("Add a robot first")
+    return _call("execute", command="set_params", args={"id": rid, "params": {"wrist_camera": bool(on)}})
+
+
+@server.tool()
+def get_camera_image(camera: str | None = None, marks: bool = True, width: int = 800, height: int = 600):
+    """See through a cell camera (camera id, a robot id for its wrist camera, or omit for the first
+    camera). With marks=True every visible part has a blue NUMBER and every place (pallet, table,
+    conveyor) an orange LETTER; the legend maps them to object ids. Use it to choose a part and a
+    place, then call ai_pick(part=..., target=...)."""
+    _, res = _raw("get_camera_image", {"camera": camera, "marks": marks, "width": width, "height": height})
+    img = Image(data=base64.b64decode(res["png_base64"]), format="png")
+    return [img, {"camera": res["camera"], "marks": res.get("marks", [])}]
+
+
+@server.tool()
+def ai_pick(instruction: str, robot: str | None = None, camera: str | None = None, planner: str = "auto",
+            part: str | None = None, target: str | None = None, reason: str = "", step: str | None = None) -> dict:
+    """Add an AI pick card: "pick the red can and put it on the pallet". A vision planner looks through
+    `camera` and chooses the part and the place; the robot's pick & place is planned from that.
+    planner: 'claude' (VLM, needs an Anthropic API key on the PC running the app), 'offline' (reads
+    colour / kind / name / left-right-nearest from the instruction), 'auto' (claude if set up).
+    To decide yourself, look with get_camera_image and pass part= and target= (object ids).
+    step=<id> asks again for an existing card. Returns the decision, its reason and the plan status."""
+    args: dict = {"instruction": instruction, "planner": planner, "reason": reason}
+    for k, v in (("robot", robot), ("camera", camera), ("part", part), ("target", target), ("step", step)):
+        if v is not None:
+            args[k] = v
+    return _call("ai_pick", **args)
 
 
 # ---------------------------------------------------------------- programming (Phase 2)

@@ -28,6 +28,7 @@ class ProgramInspector(QFrame):
     status = Signal(str)
     add_waypoint_requested = Signal()
     palletize_requested = Signal(str, str)        # (pallet id, step id): open the palletizing wizard
+    ai_pick_requested = Signal(str)               # step id: open the AI pick dialog for this card
 
     def __init__(self, session, state: ProgramState, parent=None):
         super().__init__(parent, objectName="panelRight")
@@ -173,6 +174,9 @@ class ProgramInspector(QFrame):
         if step["type"] == "palletize":
             self._build_palletize(step)
             return
+        if step["type"] == "ai_pick":
+            self._build_ai(step)
+            return
         if step["type"] == "wait":
             sec = NumberField(0, 600, 1, " s")
             sec.editingFinished.connect(lambda: self._commit_step(seconds=sec.value()))
@@ -228,6 +232,45 @@ class ProgramInspector(QFrame):
                 self._fields["frame"].setWordWrap(True)
                 self.col.addWidget(self._fields["frame"])
 
+    def _build_ai(self, step: dict) -> None:
+        """An AI pick card: the instruction, what the AI chose and why, ask again."""
+        lbl = QLabel()
+        lbl.setWordWrap(True)
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._fields["ai_lbl"] = lbl
+        self.col.addWidget(lbl)
+        spd = NumberField(5, 100, 0, " %")
+        spd.editingFinished.connect(lambda: self._commit_step(speed=spd.value() / 100))
+        self._fields["speed"] = spd
+        self._row(("Speed", spd))
+        row = QHBoxLayout()
+        again = QPushButton("👁  Ask again", objectName="primary")
+        again.setToolTip("Look through the camera again and decide (the cell may have changed)")
+        again.clicked.connect(lambda: self._ask_again(step["id"]))
+        edit = QPushButton("✎  Change…", objectName="ghost")
+        edit.clicked.connect(lambda: self.ai_pick_requested.emit(step["id"]))
+        row.addWidget(again)
+        row.addWidget(edit)
+        self.col.addLayout(row)
+        rem = QPushButton("🗑  Delete", objectName="danger")
+        rem.clicked.connect(self._delete_step)
+        self.col.addSpacing(4)
+        self.col.addWidget(rem)
+
+    def _ask_again(self, sid: str) -> None:
+        from ..sim import ai_pick
+        cell = self.session.cell
+        rid, _, st = P.find_step(cell, sid)
+        old = st.get("decision") or {}
+        planner = old.get("planner") if old.get("planner") in ("claude", "offline") else "auto"
+        try:
+            d = ai_pick.ask(self.session.engine, st.get("instruction", ""), old.get("camera") or None, planner, rid)
+        except ai_pick.AIError as e:
+            self.status.emit(str(e))
+            return
+        self._run("ai_pick", {"step": sid, "decision": d})
+        self.status.emit(f"The AI chose again: {P.ai_summary(cell, P.find_step(cell, sid)[2])}")
+
     def _build_palletize(self, step: dict) -> None:
         """A Palletize card: what it stacks, speed, edit pattern, box problems."""
         lbl = QLabel(objectName="subtle")
@@ -273,7 +316,7 @@ class ProgramInspector(QFrame):
         cell = self.session.cell
         rid, i, _ = P.find_step(cell, step["id"])
         n = len(P.program_of(cell, rid)["steps"])
-        self._set("kind", step["type"].upper())
+        self._set("kind", step["type"].replace("_", " ").upper())
         self._set("of", f"Step {i + 1} of {n}  ·  {cell.get(rid).name}")
         t = self._fields["title"]
         if not t.hasFocus():
@@ -289,6 +332,17 @@ class ProgramInspector(QFrame):
             self._set_note("note", "ok", "")
         if step["type"] == "wait":
             self._set("seconds", step.get("seconds", 1.0))
+            return
+        if step["type"] == "ai_pick":
+            d = step.get("decision") or {}
+            self._set("speed", step.get("speed", 1.0) * 100)
+            if d:
+                who = {"claude": "Claude (vision AI)", "offline": "offline planner",
+                       "mcp": "Claude over MCP"}.get(d.get("planner"), d.get("planner"))
+                self._set("ai_lbl", f"“{step.get('instruction', '')}”<br><b>{P.ai_summary(cell, step).split(' · ')[0]}"
+                                    f"</b><br><span style='color:#6b7785'>{who}: {d.get('reason', '')}</span>")
+            else:
+                self._set("ai_lbl", f"“{step.get('instruction', '')}”<br>Not decided yet — press <b>Ask again</b>.")
             return
         if step["type"] == "palletize":
             from ..sim import conveyor

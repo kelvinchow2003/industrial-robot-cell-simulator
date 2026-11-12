@@ -33,6 +33,9 @@ KIND_DEFAULTS: dict[str, dict[str, Any]] = {
     "pallet": {"size": [1.2, 0.8, 0.144], "color": [0.72, 0.56, 0.38, 1.0]},
     # see conveyor.py: parts flow along local +x to an end stop; "feed" = what it brings
     "conveyor": {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": None, "color": [0.24, 0.26, 0.29, 1.0]},
+    # see cameras.py: pose = the lens; "aim" = None (own orientation) | object id | [x, y, z] | "auto"
+    "camera": {"size": [0.09, 0.07, 0.06], "fov": 58.0, "resolution": [640, 480], "aim": None,
+               "mount_height": 2.0, "color": [0.36, 0.40, 0.46, 1.0]},
 }
 
 

@@ -603,3 +603,24 @@ without that part the cell still opens and the part shows as a red box.
 - Picks come only from a conveyor's end stop (a fixed pick station is a conveyor with no belt run).
 - A Palletize card plans every box (~1.5 s for 35); very tall or multi-pallet cells will make edits feel slower.
 - Layouts are rectangles on a flat pallet; bags are treated as boxes for patterns.
+
+
+---
+
+## 15. Phase 6a results (2026-11-11): cameras + VLM planner + AI pick card
+
+| Target | Result |
+|---|---|
+| **Cameras** | A new **camera** object: overhead (looks straight down from 2 m) or side (aims at the middle of the cell, or at any object you pick, and re-aims when things move), with height and field of view in the Inspector. A **wrist camera** is a tick box on the robot: it sits beside the gripper and looks along the tool. The Inspector shows each camera's live view, marked as the AI sees it. Cameras are looks only; the planner never treats them as obstacles. |
+| **What the camera sees** | `vision.py`: MuJoCo's off-screen renderer gives colour, **depth** and **segmentation**, the same headless and inside the app. Every pixel maps to its cell object, and depth deprojects to a world point (checked: a can's top within 1 cm). **Set-of-marks:** blue numbers on visible parts, orange letters on places (pallets, tables, conveyors). Only what is actually visible gets a mark. |
+| **Planners** | **Claude** (VLM, `claude-opus-5-5`): the marked image + the instruction, structured JSON output (part mark, place mark, reason), server-side refusal fallback, and every API failure turned into a plain reason. **Offline** (no network): colour, kind and name words, "left / right / front / back / nearest / farthest / biggest / smallest / heaviest", "the other table", names like "table 2". **Claude over MCP** is a planner too: it looks with `get_camera_image` and passes `part` / `target`. Answers are checked against what the camera saw, so a made-up mark is refused. |
+| **AI pick card** | 🤖 "AI: pick the red can and put it on table 2". It stores the decision (part, place, a free spot on the place, reason, planner, camera) and is expanded at plan time into the normal six-move pick & place, so it is checked, timed, run and exported like one. Several AI picks onto one table get separate free spots. Ask again (re-look), Change…, undo. If the part is gone, the card says "press Ask again". |
+| **Dialog** | Program → **AI pick…** or the AI pick block: type the instruction, choose the camera and planner, **Look & decide**. The marked image shows the choice outlined in green with the AI's reason; then Add to program. Without an API key it says how to set Claude up, and Auto falls back to the offline planner. |
+| **Claude (MCP)** | 53 tools (+4): `add_camera`, `set_wrist_camera`, `get_camera_image` (returns the image and the mark legend), `ai_pick`. `set_object` gained `color_hex`. Verified with a real MCP client: camera, marks, an offline AI pick, an AI pick Claude decided itself, and the run. |
+| Tests | 97 pass (+10 in `tests/test_ai_pick.py`): camera placement / aiming / naming, marks + depth, the offline planner on four instructions, its refusals, the **Claude planner with a fake client** (request shape: model, image, schema, fallback; refusal, bad mark and connection errors), three AI picks sharing a table run without knocks, undo, and the API. The app self-test drops a camera, checks its Inspector preview, uses the dialog and runs the card. |
+
+**Not yet / known limits:**
+- **The Claude planner hasn't been run against the live API.** There is no API key on this PC; it is tested with a fake client. Set `ANTHROPIC_API_KEY` (or `ant auth login`) and the dialog's Auto uses it.
+- Decisions are made on the cell's **start state** (like every planned pick): a second card can't pick a part an earlier card moved. Deciding during the run from live images is Phase 6c (closed loop).
+- The VLM chooses *which* part and *where*; the grasp itself is still the gripper's standard grasp. Grasp points from the image (depth deprojection is in place) come with Contact grasping in 6b.
+- Each look takes ~0.1–0.7 s (renderer warm-up); a Claude call adds a few seconds.

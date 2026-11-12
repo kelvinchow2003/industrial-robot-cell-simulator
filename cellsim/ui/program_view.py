@@ -38,7 +38,7 @@ SNAP_M = 0.04          # snap the tool onto a part's grasp point within this dis
 LEVEL_RGB = {"ok": (0.12, 0.44, 0.92), "warn": (0.85, 0.55, 0.10), "bad": (0.84, 0.27, 0.27)}
 GHOST_RGB = {"ok": (0.16, 0.72, 0.42), "warn": (0.90, 0.60, 0.12), "bad": (0.88, 0.26, 0.26)}
 LEVEL_QT = {"ok": "#1f6feb", "warn": "#c7811a", "bad": "#d64545"}
-STEP_QT = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12"}
+STEP_QT = {"move": "#1f6feb", "pick": "#1a9e5f", "place": "#d64545", "wait": "#7b8794", "palletize": "#d68a12", "ai_pick": "#6d4fd6"}
 
 
 class ProgramState(QObject):

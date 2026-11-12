@@ -11,7 +11,9 @@ Methods (all params/results are JSON):
     height, azimuth, elevation, distance, lookat}, save_cell{path},
     load_cell{path}, export_mjcf{path}, get_program{robot}, check_reach{robot, pos, rpy},
     run_program{seconds}, get_report, export_urscript{robot, path},
-    preview_pallet{pallet, source | item, pattern, layers, gap, overhang, layout, layout_even}
+    preview_pallet{pallet, source | item, pattern, layers, gap, overhang, layout, layout_even},
+    list_cameras, get_camera_image{camera, width, height, marks}, ai_pick{instruction, robot, camera, planner,
+    part, target, reason, step, index}
 """
 from __future__ import annotations
 
@@ -204,6 +206,72 @@ class Dispatcher:
             spec["b"] = layout_even
         out = pp.describe(size[:2], box, spec, mass)
         return {**({"part": what} if what else {}), "box_mm": [round(v * 1000) for v in box[:3]], **out}
+
+    # ---- cameras + AI pick (Phase 6a) -------------------------------------------
+    def m_list_cameras(self) -> dict:
+        from ..sim import ai_pick, cameras
+        cell = self.session.cell
+        out = []
+        for name, title in cameras.names(cell).items():
+            row = {"camera": name, "name": title}
+            o = cell.objects.get(name.split("/")[0])
+            if cameras.is_camera(o):
+                row.update(id=o.id, pos_mm=[round(v * 1000) for v in o.pose.pos], **cameras.describe(cell, o))
+            out.append(row)
+        return {"cameras": out, "claude_vision_ready": ai_pick.claude_available()}
+
+    def m_get_camera_image(self, camera: str | None = None, width: int = 800, height: int = 600,
+                           marks: bool = True) -> dict:
+        """What a camera sees — with set-of-marks (numbers on parts, letters on places) and the legend."""
+        from ..sim import ai_pick, cameras, vision
+        width, height = max(64, min(int(width), 1600)), max(64, min(int(height), 1200))
+        eng = self.session.engine
+        if marks:
+            mk = vision.marked(eng, camera, width, height)
+            legend = mk.legend(eng)
+            cant = ai_pick.cant_hold(eng, None, mk.parts.values())
+            for row in legend:
+                if row["id"] in cant:
+                    row["gripper_cant_hold"] = cant[row["id"]]
+            return {"camera": mk.frame.camera, "png_base64": base64.b64encode(mk.png()).decode("ascii"),
+                    "marks": legend}
+        fr = vision.capture(eng, cameras.resolve(self.session.cell, camera), width, height)
+        return {"camera": fr.camera, "png_base64": base64.b64encode(fr.png()).decode("ascii")}
+
+    def m_ai_pick(self, instruction: str = "", robot: str | None = None, camera: str | None = None,
+                  planner: str = "auto", part: str | None = None, target: str | None = None, reason: str = "",
+                  step: str | None = None, index: int | None = None) -> dict:
+        """Look and decide (or take the caller's own decision: part + target), then add / update the
+        AI pick card."""
+        from ..sim import ai_pick
+        from ..sim.commands import _robot
+        eng, cell = self.session.engine, self.session.cell
+        if step is not None:
+            from ..sim import program as P
+            rid, _, st = P.find_step(cell, step)
+            instruction = instruction or st.get("instruction", "")
+        else:
+            rid = _robot(cell, robot).id
+        try:
+            if part is not None or target is not None:
+                if part is None or target is None:
+                    raise ApiError("give both part and target (or neither, to let the AI decide)")
+                d = ai_pick.manual(eng, instruction, part, target, reason, camera)
+            else:
+                d = ai_pick.ask(eng, instruction, camera, planner, rid)
+        except ai_pick.AIError as e:
+            raise ApiError(str(e)) from None
+        args = {"instruction": d["instruction"], "decision": d}
+        if step is not None:
+            args["step"] = step
+        else:
+            args.update(robot=rid, **({"index": index} if index is not None else {}))
+        res = self.session.stack.run("ai_pick", args)
+        plan = self.session.plan(rid)
+        sp = plan.step(res["step"]) if plan else None
+        return {**res, "decision": {k: d[k] for k in ("part", "target", "reason", "planner", "model")
+                                    if k in d},
+                "status": sp.level if sp else None, **({"problem": sp.reason} if sp and sp.reason else {})}
 
     def m_get_gripper(self, robot: str | None = None) -> dict:
         from ..sim import grippers

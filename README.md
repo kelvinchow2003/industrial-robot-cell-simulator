@@ -1,7 +1,7 @@
 # Industrial Robot Cell Simulator
 
 A MuJoCo-based simulator for building UR robot cells for sales demos. The full
-plan is in [PLAN.md](PLAN.md). **Status: Phase 5 (palletizing + conveyors) done.**
+plan is in [PLAN.md](PLAN.md). **Status: Phase 6a (cameras + AI pick) done; Phase 6b next.**
 
 ## Setup (Windows, Python 3.14)
 
@@ -68,6 +68,13 @@ choose column / interlock / pinwheel, or drag boxes around in the layer editor, 
 One Palletize card stacks the whole pallet. The run report gives boxes per hour, any time spent
 waiting for the conveyor, and every box that shifted, tipped or fell, with what to change.
 
+AI pick: drag a **camera** tile over the work area, or tick **Wrist camera** on a robot. Its live
+view is in the Inspector. In Program mode, **AI pick…**: type "pick the red can and put it on
+table 2", and a vision planner looks through the camera, numbers the parts and letters the
+places, and chooses. The card is planned like any pick & place. The **Claude** planner (a VLM)
+needs `ANTHROPIC_API_KEY` set (or `ant auth login`) on the PC running the app; the **offline**
+planner reads colours, kinds, names and left / right / nearest / biggest with no network.
+
 ## Connect Claude (MCP)
 
 Claude Code:
@@ -91,7 +98,8 @@ undoable. Otherwise the tools run the same engine headless (set
 `generate_pick_place`, `get_program`, `run_program`, `jog_tool`, `add_waypoint`,
 `edit_step`, `export_urscript` and more, plus parts: `add_part`, `import_part` (by file
 path), `set_grasp_point`, plus grippers: `mount_gripper`, `get_gripper`, `import_gripper`
-plus palletizing: `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet` (49 tools).
+plus palletizing: `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet`, plus AI pick:
+`add_camera`, `set_wrist_camera`, `get_camera_image` (with numbered marks), `ai_pick` (53 tools).
 
 ## Layout
 
@@ -109,6 +117,8 @@ cellsim/
             grippers) · gripper_mjcf.py (gripper geometry + fingers on the flange)
             conveyor.py (belt, feed, pick spot) · pallet_pattern.py (patterns, stack
             order, stability checks)
+            cameras.py (cameras, aiming, wrist camera) · vision.py (RGB / depth / segmentation,
+            set-of-marks) · ai_pick.py (Claude VLM + offline planners, free spots)
   session.py   Cell + commands + engine, shared by app and headless
   api/      dispatch.py (one method table) · server.py (localhost WebSocket)
             backends.py (app vs headless)
@@ -119,6 +129,7 @@ cellsim/
             import_dialog.py (CAD import: preview, weight, click the grasp point)
             gripper_dialog.py (custom gripper wizard: click the TCP)
             pallet_dialog.py (palletizing wizard + drag-and-drop layer editor)
+            ai_pick_dialog.py (say what to pick; see what the AI saw and chose)
   export/   web_bundle.py (.mjb + init.json for the browser)
   app.py    desktop entry point
 mcp_server.py   MCP tools for Claude (mm / deg / kg)

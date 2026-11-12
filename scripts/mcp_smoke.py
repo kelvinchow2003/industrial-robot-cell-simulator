@@ -196,6 +196,30 @@ async def main(out_dir: Path) -> None:
         img = await call("render_view", width=800, height=500, azimuth_deg=135)
         (out_dir / "mcp_pallet_render.png").write_bytes(base64.b64decode(img["_data"]))
 
+        # ---- Phase 6a: cameras + AI pick — Claude looks through a camera and decides
+        await call("new_cell", name="MCP AI pick")
+        ped = await call("add_pedestal")
+        await call("add_robot", model="UR10e", on=ped["id"])
+        await call("mount_gripper", gripper="robotiq_2f85")
+        tab = await call("add_table", x_mm=750)
+        await call("add_part", type="can", on=tab["id"], x_mm=600, y_mm=200)
+        red = await call("add_part", type="can", on=tab["id"], x_mm=850, y_mm=-200)
+        await call("set_object", id=red["id"], color_hex="#d92626")
+        out_tab = await call("add_table", y_mm=950, yaw_deg=90, name="Outfeed table")
+        cam = await call("add_camera", kind="overhead", x_mm=500, y_mm=300, z_mm=2400)
+        await call("set_wrist_camera", on=True)
+        seen = await call("get_camera_image", camera=cam["id"])
+        (out_dir / "mcp_camera_marks.png").write_bytes(base64.b64decode(seen[0]["_data"]))
+        print("get_camera_image ->", [(m["mark"], m["name"], m.get("colour", m["kind"])) for m in seen[1]["marks"]])
+        a = await call("ai_pick", instruction="pick the red can and put it on the outfeed table", planner="offline")
+        print("ai_pick (offline) ->", a["summary"], "|", a["decision"]["reason"], "|", a["status"])
+        silver = next(m["id"] for m in seen[1]["marks"] if m.get("colour") == "silver")
+        b2 = await call("ai_pick", instruction="the other can too", part=silver, target=out_tab["id"],
+                        reason="I can see it at mark 1")
+        print("ai_pick (Claude decided over MCP) ->", b2["summary"], "|", b2["status"])
+        rep = await call("run_program")
+        print("run_program (AI picks) ->", [e["event"] for e in rep["events"]], "knocked", rep["knocked_parts"])
+
 
 if __name__ == "__main__":
     pos = [a for a in sys.argv[1:] if not a.startswith("--")]

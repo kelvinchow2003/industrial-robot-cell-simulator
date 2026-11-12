@@ -162,6 +162,17 @@ def _back_reach(q) -> float:
     return max(0.0, abs(a) - (_SHOULDER_BAND[1] - _SHOULDER_BAND[0]) / 2)
 
 
+#: a posture within this much (rad) of the band's edge costs extra: a short move from there (the
+#: descent to a pick) tips it over into reaching back, where the upper arm sweeps the table
+_EDGE = math.radians(18)
+
+
+def _band_margin(q) -> float:
+    """How far (rad) the shoulder is inside the reach-forward band (0 = on or past its edge)."""
+    a = math.remainder(float(q[1]) - (_SHOULDER_BAND[0] + _SHOULDER_BAND[1]) / 2, 2 * math.pi)
+    return max(0.0, (_SHOULDER_BAND[1] - _SHOULDER_BAND[0]) / 2 - abs(a))
+
+
 def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
           max_iter: int = 120, quick: bool = False) -> np.ndarray | None:
     """Joint solution for world tool pose ``T`` near ``prefer``, or None."""
@@ -180,11 +191,11 @@ def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
         # avoid reaching back over the shoulder (upper arm past horizontal): it sweeps the
         # whole cell and is never how a UR is taught
         back = _back_reach(q)
-        cost += 4.0 + 10.0 * back if back > 0 else 0.0
+        cost += 4.0 + 10.0 * back if back > 0 else 8.0 * max(0.0, _EDGE - _band_margin(q))
         if cost < best_cost:
             best, best_cost = q, cost
         if k == 0 and (quick or (np.max(np.abs(q - prefer)) < 0.8 and singularity.wrist_margin(q) > 15
-                                 and _back_reach(q) == 0)):
+                                 and _band_margin(q) >= _EDGE)):
             break                     # the warm start landed nearby on a healthy branch: take it
     return best
 
@@ -549,53 +560,83 @@ class _Planner:
 
     # ---- the program -------------------------------------------------------------------
     def run(self) -> Plan:
-        from . import conveyor
-        cell, plan = self.cell, self.plan
+        plan = self.plan
         for step in self.prog.get("steps", []):
             sp = StepPlan(step["id"], step["type"], t0=self.now)
             plan.steps.append(sp)
             if step["type"] == "wait":
                 self.dwell(max(0.0, float(step.get("seconds", 1.0))))
-                sp.t1 = self.now
-                continue
-            if step["type"] == "palletize":
+            elif step["type"] == "palletize":
                 self.palletize(step, sp)
-                sp.t1 = self.now
-                continue
-            try:
-                T = P.step_world(cell, step)
-            except KeyError as e:
-                sp.level, sp.reason, sp.t1 = BAD, str(e.args[0]), self.now
-                continue
-            sp.T = T
-            sspeed = self.speed * float(np.clip(step.get("speed", 1.0), 0.05, 1.0))
-            if step["type"] == "pick" and conveyor.is_conveyor(cell.objects.get(step.get("ref") or "")):
-                plan.events.append((self.now, "need", step["id"], step["ref"]))     # wait for the photo-eye
-            seg, sp.level, sp.reason = self.motion(T, step.get("motion", "joint"), step["type"], sspeed)
-            if seg is None:
-                sp.t1 = self.now
-                continue
-            self.go(seg)
-            sp.q = self.q.copy()
-            if sp.level == OK:
-                hit = self.carried_hit(seg)
-                if hit is not None:
-                    sp.level, sp.reason = WARN, (f"{self.carry[0].name} would hit {hit.name} on the way — raise "
-                                                 f"the approach, or move {hit.name}")
-            if step["type"] == "pick":
-                self.pick_checks(T, sp)
-                plan.events.append((self.now, "grip", step["id"], None))
-                self.dwell(GRIP_DWELL)
-                plan.picks += 1
-            elif step["type"] == "place":
-                if self.holding is None and sp.level == OK:
-                    sp.level, sp.reason = WARN, "Nothing in the gripper — add a Pick before this"
-                self.holding = self.carry = None
-                plan.events.append((self.now, "release", step["id"], None))
-                self.dwell(GRIP_DWELL)
+            elif step["type"] == "ai_pick":
+                self.ai_pick(step, sp)
+            else:
+                self.waypoint(step, sp)
             sp.t1 = self.now
         plan.times, plan.q = np.array(self.times), np.array(self.qs)
         return plan
+
+    def waypoint(self, step: dict, sp: StepPlan) -> None:
+        """A move / pick / place step: the motion to its waypoint, then grip or release."""
+        from . import conveyor
+        cell, plan = self.cell, self.plan
+        try:
+            T = P.step_world(cell, step)
+        except KeyError as e:
+            sp.level, sp.reason = BAD, str(e.args[0])
+            return
+        sp.T = T
+        sspeed = self.speed * float(np.clip(step.get("speed", 1.0), 0.05, 1.0))
+        if step["type"] == "pick" and conveyor.is_conveyor(cell.objects.get(step.get("ref") or "")):
+            plan.events.append((self.now, "need", step["id"], step["ref"]))     # wait for the photo-eye
+        seg, sp.level, sp.reason = self.motion(T, step.get("motion", "joint"), step["type"], sspeed)
+        if seg is None:
+            return
+        self.go(seg)
+        sp.q = self.q.copy()
+        if sp.level == OK:
+            hit = self.carried_hit(seg)
+            if hit is not None:
+                sp.level, sp.reason = WARN, (f"{self.carry[0].name} would hit {hit.name} on the way — raise "
+                                             f"the approach, or move {hit.name}")
+        if step["type"] == "pick":
+            self.pick_checks(T, sp)
+            plan.events.append((self.now, "grip", step["id"], None))
+            self.dwell(GRIP_DWELL)
+            plan.picks += 1
+        elif step["type"] == "place":
+            if self.holding is None and sp.level == OK:
+                sp.level, sp.reason = WARN, "Nothing in the gripper — add a Pick before this"
+            self.holding = self.carry = None
+            plan.events.append((self.now, "release", step["id"], None))
+            self.dwell(GRIP_DWELL)
+
+    def ai_pick(self, step: dict, sp: StepPlan) -> None:
+        """An AI pick card: the AI's decision (which part, where to) as a full pick & place —
+        the same six moves as a 3-click pick & place, planned and checked the same way."""
+        d = step.get("decision")
+        if not d:
+            sp.level, sp.reason = BAD, "No decision yet — press Ask so the AI looks and decides"
+            return
+        try:
+            subs = pick_place_steps(self.cell, self.rid, d["part"], d.get("target"), d.get("place_xy"))
+        except KeyError as e:
+            sp.level, sp.reason = BAD, (f"{e.args[0] if e.args else e} is gone — the cell changed since the AI "
+                                        "decided; press Ask again")
+            return
+        except ValueError as e:
+            sp.level, sp.reason = BAD, str(e.args[0] if e.args else e)
+            return
+        for sub in subs:
+            sub["id"], sub["speed"] = step["id"], step.get("speed", 1.0)
+            ssp = StepPlan(step["id"], sub["type"])
+            self.waypoint(sub, ssp)
+            if _RANK[ssp.level] > _RANK[sp.level]:
+                sp.level, sp.reason = ssp.level, f"{sub['title']}: {ssp.reason}"
+            if ssp.q is not None:
+                sp.q, sp.T = ssp.q, ssp.T
+            if ssp.level == BAD:
+                return
 
     def pick_checks(self, T: np.ndarray, sp: StepPlan) -> None:
         grip, entry = self.grip, self.entry
@@ -762,7 +803,7 @@ def _solids(cell: Cell, exclude=frozenset()) -> list[tuple]:
     from . import snapping
     out = []
     for o in cell.objects.values():
-        if o.kind == "robot" or o.id in exclude:
+        if o.kind in ("robot", "camera") or o.id in exclude:       # cameras are looks only
             continue
         hx, hy = snapping.half_extents(o.kind, o.params)
         z0 = float(o.pose.pos[2])

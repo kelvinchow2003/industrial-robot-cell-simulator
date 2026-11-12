@@ -15,6 +15,9 @@ Step types (one card each in the program strip)::
     palletize  a whole pallet from a conveyor: ``source`` (conveyor id),
            ``pallet`` (id) and ``pattern`` (see ``pallet_pattern``) — the planner
            expands it into a pick & place per box
+    ai_pick  "pick the red can and put it on the pallet": ``instruction`` and the
+           AI's ``decision`` (part, target, place_xy, reason …, see ``ai_pick.py``);
+           the planner expands it into a pick & place
 
 Everything is JSON (SI units: metres, radians) so commands can snapshot it for
 undo and the API can hand it straight to Claude. No Qt / MuJoCo in here.
@@ -28,7 +31,7 @@ import numpy as np
 
 from .cell import Cell, CellObject
 
-STEP_TYPES = ("move", "pick", "place", "wait", "palletize")
+STEP_TYPES = ("move", "pick", "place", "wait", "palletize", "ai_pick")
 MOTIONS = ("joint", "linear")
 
 #: Pointing straight down, yaw 0 (tool z = world -z).
@@ -46,6 +49,7 @@ STEP_STYLE = {
     "place": ("🟥", "#fde8e8"),
     "wait": ("⏱", "#f1f3f5"),
     "palletize": ("📦", "#fff1d6"),
+    "ai_pick": ("🤖", "#ece6ff"),
 }
 
 
@@ -92,6 +96,10 @@ def make_step(stype: str, sid: str, **kw) -> dict:
     step = {"id": sid, "type": stype, "title": kw.get("title") or ""}
     if stype == "wait":
         step["seconds"] = float(kw.get("seconds", 1.0))
+        return step
+    if stype == "ai_pick":
+        step.update(instruction=str(kw.get("instruction", "")), decision=kw.get("decision"),
+                    speed=float(kw.get("speed", 1.0)))
         return step
     if stype == "palletize":
         from .pallet_pattern import DEFAULT_SPEC
@@ -178,6 +186,8 @@ def step_title(cell: Cell, step: dict) -> str:
     if t == "palletize":
         pal = cell.objects.get(step.get("pallet") or "")
         return f"Palletize {pal.name}" if pal else "Palletize"
+    if t == "ai_pick":
+        return f"AI: {step.get('instruction') or 'pick'}"
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"
@@ -191,6 +201,8 @@ def step_subtitle(cell: Cell, step: dict) -> str:
         return "pause"
     if t == "palletize":
         return palletize_summary(cell, step)
+    if t == "ai_pick":
+        return ai_summary(cell, step)
     ref = cell.objects.get(step.get("ref") or "")
     mot = "straight" if step.get("motion") == "linear" else "free move"
     spd = f" · {step.get('speed', 1.0) * 100:.0f}%" if abs(step.get("speed", 1.0) - 1.0) > 1e-6 else ""
@@ -208,6 +220,12 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
         d = {"step": s["id"], "index": i, "type": s["type"], "title": step_title(cell, s)}
         if s["type"] == "wait":
             d["seconds"] = s.get("seconds", 1.0)
+        elif s["type"] == "ai_pick":
+            dd = s.get("decision") or {}
+            d.update(instruction=s.get("instruction"), speed_pct=round(s.get("speed", 1) * 100),
+                     decided=bool(dd), summary=ai_summary(cell, s),
+                     **({"part": dd.get("part"), "target": dd.get("target"), "reason": dd.get("reason"),
+                         "planner": dd.get("planner"), "model": dd.get("model")} if dd else {}))
         elif s["type"] == "palletize":
             d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
                      summary=palletize_summary(cell, s), **pattern_mm(s.get("pattern") or {}))
@@ -234,6 +252,16 @@ def pattern_mm(spec: dict) -> dict:
             out["layout_odd_mm" if k == "a" else "layout_even_mm"] = [
                 [round(x * 1000), round(y * 1000), round(math.degrees(yaw))] for x, y, yaw in spec[k]]
     return out
+
+
+def ai_summary(cell: Cell, step: dict) -> str:
+    """"Can 2 → EUR pallet · Claude" (or that it hasn't looked yet)."""
+    d = step.get("decision")
+    if not d:
+        return "not decided yet — press Ask"
+    p, t = cell.objects.get(d.get("part") or ""), cell.objects.get(d.get("target") or "")
+    who = {"claude": "Claude", "offline": "offline", "mcp": "Claude (MCP)"}.get(d.get("planner"), d.get("planner"))
+    return f"{p.name if p else d.get('part')} → {t.name if t else d.get('target')} · {who}"
 
 
 def palletize_summary(cell: Cell, step: dict) -> str:

@@ -441,6 +441,9 @@ class MujocoViewport(QOpenGLWidget):
             snap = snapping.snap_xy(cell, cand, obj.kind, obj.params, pr["exclude"],
                                     free=bool(ev.modifiers() & Qt.KeyboardModifier.AltModifier), hint=hit[1])
             self._guides = snap.guides
+            if obj.kind == "camera":                       # a camera slides at its own height
+                snap.pos = [snap.pos[0], snap.pos[1], float(obj.pose.pos[2])]
+                snap.label = f"at {obj.pose.pos[2] * 1000:.0f} mm (set the height in the Inspector)"
             self.session.stack.execute(MoveObject(id=pr["id"], pos=snap.pos), merge=True)
             self.status.emit(f"{obj.name}  ·  x {snap.pos[0]*1000:.0f}  y {snap.pos[1]*1000:.0f} mm  ·  "
                              f"{snap.label}  ·  hold Alt to place freely")
@@ -561,13 +564,22 @@ class MujocoViewport(QOpenGLWidget):
             self.update()
             return pv["feed"]
         try:
-            res = self.session.stack.run("add_object", {"item": pv["key"], "pos": pv["snap"].pos})
+            pos = list(pv["snap"].pos)
+            if pv["kind"] == "camera":
+                pos[2] = 0.0                             # it hangs at its mount height, wherever it was dropped
+            res = self.session.stack.run("add_object", {"item": pv["key"], "pos": pos})
         except CommandError as e:
             self.status.emit(str(e))
             return None
         self.set_selected(res["id"])
         self.item_dropped.emit(res["id"])
-        self.status.emit(f"Added {res['name']} {pv['snap'].label}  ·  drag it to adjust  ·  Ctrl+Z to undo")
+        if pv["kind"] == "camera":
+            o = self.session.cell.get(res["id"])
+            self.status.emit(f"Added {res['name']} at {o.pose.pos[2] * 1000:.0f} mm — "
+                             + ("it looks straight down" if o.params.get("aim") is None else "it aims at the cell")
+                             + "; its view is in the Inspector  ·  Ctrl+Z to undo")
+        else:
+            self.status.emit(f"Added {res['name']} {pv['snap'].label}  ·  drag it to adjust  ·  Ctrl+Z to undo")
         self.update()
         return res["id"]
 
