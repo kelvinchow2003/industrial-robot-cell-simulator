@@ -63,11 +63,17 @@ class Engine:
         A = mujoco.mjtObj.mjOBJ_ACTUATOR
         self._grip = {}
         for rid, gb in self.info.robot_gripper.items():
+            gbodies = {_id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in gb.bodies}
             self._grip[rid] = {
                 "build": gb,
                 "fingers": np.array([_id(m, A, n) for n in gb.fingers], int),
                 "finger_q": np.array([m.jnt_qposadr[_id(m, J, n)] for n in gb.finger_joints], int),
                 "robotiq": _id(m, A, gb.robotiq) if gb.robotiq else None,
+                # contact mode: the geoms that touch parts, and the cups / foam zones that seal
+                "touch": np.array([g for g in range(m.ngeom) if m.geom_bodyid[g] in gbodies
+                                   and m.geom_contype[g]], int),
+                "suction": [(_id(m, mujoco.mjtObj.mjOBJ_BODY, body), np.array(c, float),
+                             np.array(pts, float), kind) for body, c, pts, kind in gb.suction],
             }
         self._build_feeds()
         # Sleeping (MuJoCo 4): a settled pallet stack costs nothing until something touches it.
@@ -160,7 +166,7 @@ class Engine:
                     self._spawn(cid, belt)
         if not len(self._rider_bids):
             return
-        held = {int(self.model.eq_obj2id[h["eq"]]) for h in self._holds.values() if d.eq_active[h["eq"]]}
+        held = self._held_bodies()
         pos = d.xpos[self._rider_bids]
         d.xfrc_applied[self._rider_bids] = 0.0
         for belt in self._belts_cache:
@@ -259,9 +265,16 @@ class Engine:
         """Back to t = 0: robots in their taught pose, every object where the cell says,
         nothing gripped."""
         mujoco.mj_resetData(self.model, self.data)
-        self.data.eq_active[:] = 0
+        for eq in self._weld.values():          # grip welds off (the Robotiq's linkage constraints stay on)
+            self.data.eq_active[eq] = 0
         self._holds: dict[str, dict] = {}       # rid -> the grip being carried (see grip())
-        self.drops: list[tuple] = []            # (t, rid, part, why) — grips that let go (physical mode)
+        #: (t, rid, part, why[, kind]) — grips that let go (physical / contact); kind "missed" =
+        #: a contact grip that never took hold, else "dropped"
+        self.drops: list[tuple] = []
+        self._suck: dict[str, float] = {}       # contact mode: rid -> vacuum on since (sim time)
+        self._seal: dict[str, dict] = {}        # rid -> {body: suction force (N)} from the last seal check
+        self._qfrc_suck = np.zeros(self.model.nv)
+        self._tick = 0
         for cid, f in self._feed.items():
             f["next"], f["last"] = 0, -1.0
             for k in range(len(f["ids"])):
@@ -312,6 +325,10 @@ class Engine:
     def physical(self, rid: str) -> bool:
         return self._grip[rid]["build"].physical
 
+    def contact(self, rid: str) -> bool:
+        """Contact grasp mode: no weld — friction and suction hold the part (or don't)."""
+        return self._grip[rid]["build"].contact
+
     def set_gripper_width(self, rid: str, width: float, snap: bool = False) -> None:
         """Drive the fingers to an opening (m); ``snap`` also puts them there now."""
         gr = self._grip.get(rid)
@@ -330,6 +347,15 @@ class Engine:
         gr = self._grip.get(rid)
         if gr is not None:
             self.set_gripper_width(rid, gr["build"].spec.stroke, snap)
+            self.vacuum(rid, False)
+
+    def vacuum(self, rid: str, on: bool) -> None:
+        """Contact mode: switch a vacuum gripper's suction on / off."""
+        if on and rid in self._grip and self._grip[rid]["suction"]:
+            self._suck.setdefault(rid, self.time)
+        else:
+            self._suck.pop(rid, None)
+            self._seal.pop(rid, None)
 
     def grip_capacity(self, rid: str, part: str) -> dict:
         """What the gripper can hold on this part: pull-off and shear force (N), torque (N·m).
@@ -349,6 +375,17 @@ class Engine:
         step (peak grip load for the report); in **physical** mode it lets go as soon
         as the load exceeds what the cups / fingers can hold."""
         g = self.gripper(rid)
+        if self.contact(rid):
+            # nothing is attached: fingers close as far as the part lets them (rated force), cups suck
+            if g.type == "vacuum":
+                self.vacuum(rid, True)
+            else:
+                self.set_gripper_width(rid, 0.0)
+            self._holds[rid] = {"part": part, "contact": True, "peak": 0.0, "peak_what": "", "ema": {},
+                                "t0": self.data.time, "held": False, "lost": None}
+            if part is not None:
+                self._wake(part)
+            return
         if g.type != "vacuum":
             self.set_gripper_width(rid, 0.0 if width is None else width)
         if part is None:
@@ -366,11 +403,26 @@ class Engine:
         self.model.eq_data[eq, 6:10] = rel
         self.model.eq_data[eq, 10] = 1.0
         d.eq_active[eq] = 1
-        jnt = self.model.body_jntadr[b2]                        # wake it if it was asleep on a stack
-        if jnt >= 0:
-            d.qvel[self.model.jnt_dofadr[jnt]] += 1e-6
+        self._wake(part)                                        # it may be asleep on a stack
         self._holds[rid] = {"part": part, "eq": eq, "cap": self.grip_capacity(rid, part), "peak": 0.0,
                             "peak_what": "", "ema": {}, "physical": self.physical(rid), "t0": d.time}
+
+    def _wake(self, part: str) -> None:
+        b = _id(self.model, mujoco.mjtObj.mjOBJ_BODY, part)
+        jnt = self.model.body_jntadr[b]
+        if jnt >= 0:
+            self.data.qvel[self.model.jnt_dofadr[jnt]] += 1e-6
+
+    def _held_bodies(self) -> set[int]:
+        """Bodies a gripper is carrying right now (welded, or held by contact)."""
+        d, out = self.data, set()
+        for h in self._holds.values():
+            if h.get("contact"):
+                if h["held"] and h["part"]:
+                    out.add(_id(self.model, mujoco.mjtObj.mjOBJ_BODY, h["part"]))
+            elif d.eq_active[h["eq"]]:
+                out.add(int(self.model.eq_obj2id[h["eq"]]))
+        return out
 
     def grip_load(self, rid: str) -> tuple[float, str]:
         """Peak load of the current grip as a fraction of what it can hold, and which limit."""
@@ -386,6 +438,8 @@ class Engine:
     def _watch_grips(self) -> None:
         d = self.data
         for rid, h in list(self._holds.items()):
+            if h.get("contact"):
+                continue
             eq = h["eq"]
             if not d.eq_active[eq]:
                 continue
@@ -418,6 +472,138 @@ class Engine:
                                    f"{how}: needed {ema[what]:.{nd}f} {unit}, the {self.gripper(rid).title} "
                                    f"holds {cap[what]:.{nd}f} {unit}"))
 
+    # ---- contact mode: suction seal + friction-hold watch (PLAN §4.9) -------
+    #: how far (m) the face may be from a cup lip and still seal; how uneven it may be under the lip
+    SEAL_GAP = 0.003
+    SEAL_FLAT = 0.003
+    #: seal checks and hold checks run every N physics steps (rays are the costly part)
+    _CHECK_EVERY = 4
+    #: in contact mode a part counts as dropped after it has been out of the grip this long (s)
+    _LOST_AFTER = 0.08
+    #: contact mode: time the fingers / vacuum get to take hold before the grip is judged (s)
+    _CONTACT_SETTLE = 0.2
+    #: the vacuum leaks through these materials (fraction of the force kept); foam seals better
+    _LEAK = {"woven sack": (0.1, 0.6), "paper sack": (0.7, 0.9)}
+
+    def _seal_check(self, rid: str) -> dict[int, float]:
+        """Suction force (N) on each body the vacuum seals on. A cup seals only if every point
+        of its rim lands on one face of one movable body, close and flat; a foam zone pulls in
+        proportion to how much of it is covered."""
+        m, d = self.model, self.data
+        gr = self._grip[rid]
+        g = gr["build"].spec
+        cups = gr["suction"]
+        per = g.force_n / max(1, len(cups))
+        groups = np.array([1, 0, 0, 1, 0, 0], np.uint8)        # collision geoms only (parts: 0 or 3)
+        gid = np.zeros(1, np.int32)
+        out: dict[int, float] = {}
+        app: dict[int, list] = {}
+        for body, c, pts, kind in cups:
+            R = d.xmat[body].reshape(3, 3)
+            n = R[:, 2]                                         # out of the gripper, towards the part
+            start = d.xpos[body] + R @ c - n * 0.004
+            hits = []
+            for x, y in pts:
+                p0 = start + R[:, 0] * x + R[:, 1] * y
+                dist = mujoco.mj_ray(m, d, p0, n, groups, 1, -1, gid)
+                b = int(m.geom_bodyid[gid[0]]) if gid[0] >= 0 else -1
+                hits.append((b, dist, p0))
+            bodies = [b for b, dist, _ in hits if b > 0 and 0 <= dist <= 0.004 + self.SEAL_GAP
+                      and m.body_jntnum[b] > 0]
+            if not bodies:
+                continue
+            b = max(set(bodies), key=bodies.count)
+            mine = [(dist, p0) for bb, dist, p0 in hits if bb == b and 0 <= dist <= 0.004 + self.SEAL_GAP]
+            dists = [dd for dd, _ in mine]
+            if kind == "cup":
+                if len(mine) < len(hits) or max(dists) - min(dists) > self.SEAL_FLAT:
+                    continue                                    # over an edge or a bump: it leaks
+                frac = 1.0
+            else:
+                frac = len(mine) / len(hits)
+            oid = self._root_to_object.get(b)
+            obj = self.part_obj(oid) if oid else None
+            leak = self._LEAK.get(obj.params.get("material", "") if obj else "", (1.0, 1.0))
+            f = per * frac * leak[1 if kind == "foam" else 0]
+            if f <= 0:
+                continue
+            out[b] = out.get(b, 0.0) + f
+            pc = np.mean([p0 + n * dd for dd, p0 in mine], axis=0)
+            app.setdefault(b, []).append((f, pc, n))
+        self._seal[rid] = {"bodies": out, "at": app}
+        return out
+
+    def _apply_suction(self) -> None:
+        """Put this tick's suction forces into qfrc_applied (replacing last tick's)."""
+        m, d = self.model, self.data
+        d.qfrc_applied -= self._qfrc_suck
+        self._qfrc_suck[:] = 0.0
+        for rid in self._suck:
+            for b, forces in self._seal.get(rid, {}).get("at", {}).items():
+                for f, pc, n in forces:
+                    mujoco.mj_applyFT(m, d, -n * f, np.zeros(3), pc, b, self._qfrc_suck)
+        d.qfrc_applied += self._qfrc_suck
+
+    def _touching(self, rid: str, b: int) -> tuple[float, float, float, bool]:
+        """Contacts between the gripper and body ``b``: (total normal force, total friction
+        force, friction it could take = Σ μ·N, whether ``b`` also touches anything else)."""
+        m, d = self.model, self.data
+        touch = self._grip[rid]["touch"]
+        if not len(touch) or not d.ncon:
+            return 0.0, 0.0, 0.0, bool(d.ncon)
+        g1, g2 = d.contact.geom1[:d.ncon], d.contact.geom2[:d.ncon]
+        b1, b2 = m.geom_bodyid[g1], m.geom_bodyid[g2]
+        mine = (np.isin(g1, touch) & (b2 == b)) | (np.isin(g2, touch) & (b1 == b))
+        idx = np.flatnonzero(mine)
+        other = bool(np.any(((b1 == b) | (b2 == b)) & ~mine))
+        fn = ft = cap = 0.0
+        f6 = np.zeros(6)
+        for i in idx:
+            mujoco.mj_contactForce(m, d, int(i), f6)
+            mu = float(d.contact.friction[i][0])
+            fn += max(0.0, f6[0])
+            ft += float(np.hypot(f6[1], f6[2]))
+            cap += mu * max(0.0, f6[0])
+        return fn, ft, cap, other
+
+    def _watch_contact(self, rid: str, h: dict) -> None:
+        """Contact mode: is the part still in the gripper (touching the pads / sealed)? How close
+        is it to slipping (friction used / friction available, pull vs suction)? Report a grip
+        that never took hold or a part that slipped out."""
+        d = self.data
+        if h["part"] is None:
+            return
+        b = _id(self.model, mujoco.mjtObj.mjOBJ_BODY, h["part"])
+        suck = self._seal.get(rid, {}).get("bodies", {}).get(b, 0.0) if rid in self._suck else 0.0
+        fn, ft, cap, resting = self._touching(rid, b)
+        g = self.gripper(rid)
+        held = suck > 0 if g.type == "vacuum" else fn > 1e-3
+        t = d.time
+        settled = t - h["t0"] >= self._CONTACT_SETTLE
+        if held:
+            h["held"], h["lost"] = True, None
+        elif h["held"]:                                   # it was in the gripper: slipping out?
+            h["lost"] = h["lost"] if h["lost"] is not None else t
+            if t - h["lost"] >= self._LOST_AFTER:
+                self.drops.append((t, rid, h["part"], "slipped out of the gripper", "dropped"))
+                h["held"], h["part"] = False, None
+        elif settled:                                     # never took hold
+            self.drops.append((t, rid, h["part"], "the cups didn't seal on it" if g.type == "vacuum"
+                               else "the fingers didn't hold it", "missed"))
+            h["part"] = None
+        if not held or not settled or resting:       # the load counts while it is carried in the air
+            return
+        loads = {"shear": ft / cap if cap > 1e-6 else 0.0}
+        if suck > 0:
+            loads["pull"] = max(0.0, 1.0 - fn / suck)
+        k = min(1.0, self.model.opt.timestep * self._CHECK_EVERY / self._LOAD_TAU)
+        ema = h["ema"]
+        for name, v in loads.items():
+            ema[name] = ema.get(name, v) + (v - ema.get(name, v)) * k
+        what = max(ema, key=ema.get)
+        if ema[what] > h["peak"]:
+            h["peak"], h["peak_what"] = ema[what], what
+
     def release(self, rid: str) -> None:
         for (r, _), eq in self._weld.items():
             if r == rid:
@@ -427,6 +613,9 @@ class Engine:
 
     def gripped(self, rid: str) -> list[str]:
         """Parts the gripper holds right now."""
+        h = self._holds.get(rid)
+        if h is not None and h.get("contact"):
+            return [h["part"]] if h["held"] and h["part"] else []
         return [p for (r, p), eq in self._weld.items() if r == rid and self.data.eq_active[eq]]
 
     # ---- poses (cheap, no recompile) ---------------------------------------
@@ -479,9 +668,20 @@ class Engine:
                 control(self)
             if self._belts_cache:
                 self._feeds_tick()
+            check = self._tick % self._CHECK_EVERY == 0
+            self._tick += 1
+            if self._suck or self._qfrc_suck.any():
+                if check:
+                    for rid in self._suck:
+                        self._seal_check(rid)
+                self._apply_suction()
             mujoco.mj_step(self.model, self.data)
             if self._holds:
                 self._watch_grips()
+                if check:
+                    for rid, h in list(self._holds.items()):
+                        if h.get("contact"):
+                            self._watch_contact(rid, h)
         return n
 
     @property

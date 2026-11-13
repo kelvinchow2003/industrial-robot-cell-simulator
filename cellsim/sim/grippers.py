@@ -8,13 +8,17 @@ A robot's gripper is plain data on the robot: ``params["gripper"] = {"key":
     jaw      two fingers squeeze the part from the sides  TCP = between the fingertips
     clamp    side plates + tines close around a sack     TCP = the top plate (bag top)
 
-Two grasp modes:
+Three grasp modes:
 
 * **assisted** (demo default): when the gripper closes on a part that is really
   there in the simulation, a weld holds it. The part keeps its real mass and
   falls under real physics when released.
-* **physical**: only MuJoCo adhesion (vacuum) or finger friction (jaw / clamp)
-  hold the part — for engineering checks; heavy or slippery parts can drop.
+* **physical**: the same weld, but force-limited — it lets go as soon as the
+  load is more than the cups / fingers can hold (engineering checks).
+* **contact**: no weld at all. Fingers squeeze with their rated force and hold
+  by friction; vacuum cups hold by a seal model (suction only while a cup sits
+  flat on a face it fully covers; leaks on edges and sacks). Grasps succeed or
+  fail on geometry and physics alone — what AI grasp training needs (PLAN §4.9).
 
 Custom grippers come from a CAD file (STEP / STL / OBJ) with a TCP, a type and
 a weight, stored like imported parts in ``%APPDATA%/CellSim/grippers``.
@@ -34,7 +38,7 @@ from pathlib import Path
 import numpy as np
 
 GRIPPER_TYPES = ("vacuum", "jaw", "clamp")
-MODES = ("assisted", "physical")
+MODES = ("assisted", "physical", "contact")
 DEFAULT_KEY = "vacuum_cup"
 
 #: how close (m) a jaw's TCP must be to its grasp point to take hold
@@ -156,7 +160,7 @@ def check_config(cfg: dict) -> dict:
     out = dict(cfg)
     out["key"] = resolve(out.get("key", DEFAULT_KEY)).key
     if out.get("mode", "assisted") not in MODES:
-        raise ValueError("grasp mode must be 'assisted' or 'physical'")
+        raise ValueError("grasp mode must be 'assisted', 'physical' or 'contact'")
     if out.get("tcp") is not None:
         tcp = [float(v) for v in out["tcp"]]
         if len(tcp) != 3:

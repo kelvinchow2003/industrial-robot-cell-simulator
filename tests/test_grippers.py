@@ -1,4 +1,5 @@
-"""Phase 4: grippers — library, mounting, re-fitting, assisted / physical grasp, custom CAD grippers."""
+"""Phase 4: grippers — library, mounting, re-fitting, assisted / physical grasp, custom CAD grippers.
+Phase 6b: contact grasp mode (friction + suction seal, no weld)."""
 import math
 
 import numpy as np
@@ -29,7 +30,7 @@ CASES = [("vacuum_cup", "small_box", "ur10e"), ("vacuum_quad", "carton", "ur10e"
          ("jaw", "bottle", "ur10e"), ("robotiq_2f85", "can", "ur10e"), ("bag_clamp", "sack", "ur30")]
 
 
-def test_every_gripper_builds_in_both_modes():
+def test_every_gripper_builds_in_every_mode():
     for key in G.GRIPPERS:
         for mode in G.MODES:
             s, ids = _cell("carton")
@@ -142,6 +143,60 @@ def test_physical_grasp_drops_an_overloaded_part():
     s.stack.run("mount_gripper", {"mode": "assisted"})
     rep = s.run_headless()
     assert rep["dropped_parts"] == [] and rep["robots"][0]["peak_grip_load_pct"] > 100
+
+
+@pytest.mark.parametrize("key,item,robot", CASES)
+def test_contact_grasp_carries_by_friction_and_suction(key, item, robot):
+    """Contact mode: nothing is welded — pads squeeze with the rated force, cups seal."""
+    s, ids = _cell(item, robot)
+    s.stack.run("mount_gripper", {"gripper": key, "mode": "contact"})
+    s.stack.run("generate_pick_place", {"part": ids["part"], "target": ids["t2"]})
+    rep = s.run_headless()
+    assert [e["event"] for e in rep["events"]] == ["grip", "release"], rep["events"]
+    assert not s.engine.data.eq_active[list(s.engine._weld.values())].any()
+    part = next(p for p in rep["parts"] if p["id"] == ids["part"])
+    assert part["pos_mm"][:2] == pytest.approx([0, 950], abs=16)      # a tall bottle swings a little
+    assert part["pos_mm"][2] == pytest.approx(750, abs=3)
+    assert 0 < rep["robots"][0]["peak_grip_load_pct"] < 90
+    assert rep["knocked_parts"] == [] and rep["dropped_parts"] == []
+
+
+def test_contact_vacuum_fails_for_physical_reasons():
+    # too heavy for the cup's 270 N: it seals, but the part pulls off as the arm lifts
+    s, ids = _cell("small_box")
+    s.stack.run("mount_gripper", {"mode": "contact"})
+    s.stack.run("set_params", {"id": ids["part"], "params": {"mass": 30.0}})
+    s.stack.run("generate_pick_place", {"part": ids["part"], "target": ids["t2"]})
+    rep = s.run_headless()
+    assert rep["dropped_parts"] == [ids["part"]], rep["events"]
+    assert "slipped out" in next(e for e in rep["events"] if e["event"] == "dropped")["why"]
+    # a cup that hangs over the edge of the box doesn't seal at all
+    s, ids = _cell("small_box")
+    s.stack.run("mount_gripper", {"mode": "contact"})
+    sx = s.cell.get(ids["part"]).params["size"][0]
+    s.stack.run("set_params", {"id": ids["part"], "params": {"grasp": [sx / 2 - 0.01, 0, 0.18]}})
+    s.stack.run("generate_pick_place", {"part": ids["part"], "target": ids["t2"]})
+    rep = s.run_headless()
+    miss = [e for e in rep["events"] if e["event"] == "missed"]
+    assert miss and "didn't seal" in miss[0]["why"], rep["events"]
+    part = next(p for p in rep["parts"] if p["id"] == ids["part"])
+    assert part["pos_mm"][:2] == pytest.approx([750, 0], abs=3)        # still where it was
+
+
+def test_contact_jaw_misses_when_it_closes_beside_the_part():
+    s, ids = _cell("bottle")
+    s.stack.run("mount_gripper", {"gripper": "jaw", "mode": "contact"})
+    s.stack.run("generate_pick_place", {"part": ids["part"], "target": ids["t2"]})
+    s.start_run()
+    eng = s.engine
+    # something knocked the bottle 6 cm sideways after the run started: the fingers close on air
+    # (the geometric pre-check still lets them try — physics decides)
+    jnt = eng.model.body_jntadr[eng.model.body(ids["part"]).id]
+    eng.data.qpos[eng.model.jnt_qposadr[jnt]] += 0.06
+    while not s.runner.done:
+        eng.step(0.1, control=s.runner)
+    rep = s.report()
+    assert rep["missed_picks"] == 1 and rep["dropped_parts"] == [], rep["events"]
 
 
 def test_old_cells_keep_their_tool_length():

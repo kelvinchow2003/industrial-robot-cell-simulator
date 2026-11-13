@@ -24,6 +24,8 @@ from .library import ROBOTS
 from .mathutil import rpy_to_quat
 
 TIMESTEP = 0.002
+#: robot arm joint armature (kg·m²): see build_spec
+ARM_ARMATURE = 1.0e4
 
 WORLD_TEMPLATE = """
 <mujoco model={name}>
@@ -245,6 +247,12 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         info.robot_base_local[obj.id] = (np.array(base.pos, float), np.array(base.quat, float))
         frame = spec.worldbody.add_frame(pos=obj.pose.pos, quat=rpy_to_quat(obj.pose.rpy))
         prefix = f"{obj.id}/"
+        for j in child.joints:
+            # The arm is position-driven (the runner writes its joints every step), so contact
+            # forces must not move it inside a step either — otherwise a part held by friction /
+            # suction "follows" an arm that jiggles and creeps away. Huge reflected inertia makes
+            # the arm as stiff as the real one is to a part; it never changes how it is driven.
+            j.armature = ARM_ARMATURE
         joint_names = [j.name for j in child.joints]       # arm only: read BEFORE the gripper is added,
         actuator_names = [a.name for a in child.actuators]  # and before attach renames them in place
         gb = add_gripper(child, obj.params)
@@ -262,6 +270,7 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
         gb.finger_joints = [prefix + n for n in gb.finger_joints]
         gb.bodies = [prefix + n for n in gb.bodies]
         gb.robotiq = prefix + gb.robotiq if gb.robotiq else None
+        gb.suction = [(prefix + body, *rest) for body, *rest in gb.suction]
         info.robot_gripper[obj.id] = gb
         info.body_of[obj.id] = prefix + entry.base_body
         info.robot_joints[obj.id] = [prefix + n for n in joint_names]

@@ -6,13 +6,19 @@ and a ``tcp`` site. Jaws and clamps get two fingers on slide joints driven by
 position actuators; the Robotiq 2F-85 is Menagerie's model, attached as is.
 Vacuum grippers get one ``pad`` body per zone.
 
-Gripper geoms are visual only: holding is done by the engine (a weld when the
-gripper closes on a part — in physical mode a *force-limited* one that lets go
-when the cups / fingers can't hold the load, see ``Engine.grip``). The fingers
-close to the part's width so it looks right.
+In assisted / physical mode the gripper geoms are visual only: holding is done
+by the engine (a weld when the gripper closes on a part — in physical mode a
+*force-limited* one that lets go when the cups / fingers can't hold the load,
+see ``Engine.grip``). The fingers close to the part's width so it looks right.
+
+In **contact** mode nothing is welded: finger pads, cup lips and foam collide
+with parts, finger actuators squeeze with the gripper's rated force, and each
+cup / foam zone records where it seals (``GripperBuild.suction``) so the engine
+can apply suction only while it really covers a face.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +30,10 @@ from . import grippers as G
 MENAGERIE = Path(__file__).resolve().parents[2] / "assets" / "third_party" / "menagerie"
 GEOM = mujoco.mjtGeom
 VIS = dict(contype=0, conaffinity=0, group=2)
+#: contact mode: gripper geoms that touch parts (rubber pads / lips grip; steel slides)
+#: (contype 4 / conaffinity 1: they touch parts, tables and the floor, never the robot or each other)
+PAD = dict(contype=4, conaffinity=1, condim=4, friction=[0.9, 0.02, 0.001], solref=[0.004, 1.0])
+STEEL_TOUCH = dict(contype=4, conaffinity=1, condim=3, friction=[0.3, 0.005, 0.0001])
 DARK, STEEL, ALU, RUBBER = [0.22, 0.24, 0.27, 1], [0.72, 0.75, 0.79, 1], [0.82, 0.84, 0.87, 1], [0.12, 0.13, 0.15, 1]
 
 
@@ -36,15 +46,32 @@ class GripperBuild:
     finger_joints: list[str] = field(default_factory=list)
     robotiq: str | None = None                                  # the 2F-85's single actuator
     bodies: list[str] = field(default_factory=list)             # every body of the gripper
+    #: contact-mode vacuum: one entry per cup / foam zone —
+    #: (body, centre of the sealing face in that body's frame, sample points (x, y) on the face
+    #:  relative to the centre, "cup" = the whole rim must seal | "foam" = seals where covered)
+    suction: list[tuple] = field(default_factory=list)
 
     @property
     def physical(self) -> bool:
         return self.mode == "physical"
 
+    @property
+    def contact(self) -> bool:
+        return self.mode == "contact"
 
-def _geom(body, gtype, size, pos, rgba, **kw):
-    return body.add_geom(type=gtype, size=list(size) + [0] * (3 - len(size)), pos=list(pos), rgba=list(rgba),
-                         **VIS, **kw)
+
+def _geom(body, gtype, size, pos, rgba, touch: dict | None = None, **kw):
+    """A gripper geom: looks only, or (``touch`` = PAD / STEEL_TOUCH, contact mode) one parts collide with."""
+    g = body.add_geom(type=gtype, size=list(size) + [0] * (3 - len(size)), pos=list(pos), rgba=list(rgba),
+                      **VIS, **kw)
+    if touch:
+        for k, v in touch.items():
+            setattr(g, k, v)
+    return g
+
+
+def _ring(r: float, n: int = 8) -> list[tuple[float, float]]:
+    return [(0.0, 0.0)] + [(r * math.cos(2 * math.pi * k / n), r * math.sin(2 * math.pi * k / n)) for k in range(n)]
 
 
 def _hub(tool, h: float = 0.03) -> None:
@@ -62,7 +89,9 @@ def _pad_body(tool, name: str, pos, b: GripperBuild):
 def _cup(body, x, y, z_lip, r, b: GripperBuild, h: float = 0.016) -> None:
     """A bellows cup whose lip is at ``z_lip`` (body frame)."""
     _geom(body, GEOM.mjGEOM_CYLINDER, [r * 0.55, 0.012], [x, y, z_lip - h - 0.012], STEEL)
-    _geom(body, GEOM.mjGEOM_CYLINDER, [r, h / 2], [x, y, z_lip - h / 2], RUBBER)
+    _geom(body, GEOM.mjGEOM_CYLINDER, [r, h / 2], [x, y, z_lip - h / 2], RUBBER, touch=PAD if b.contact else None)
+    if b.contact:
+        b.suction.append((body.name, (x, y, z_lip), _ring(r * 0.85), "cup"))
 
 
 def _vacuum(tool, g: G.GripperSpec, b: GripperBuild) -> None:
@@ -98,7 +127,12 @@ def _vacuum(tool, g: G.GripperSpec, b: GripperBuild) -> None:
             x = -sx / 2 + zw * (k + 0.5)
             pad = _pad_body(tool, f"pad{k}", [x, 0, 0], b)
             shade = [0.16, 0.17, 0.19, 1] if k % 2 == 0 else [0.24, 0.25, 0.28, 1]
-            _geom(pad, GEOM.mjGEOM_BOX, [zw / 2 - 0.002, sy / 2, foam_h / 2], [0, 0, L - foam_h / 2], shade)
+            _geom(pad, GEOM.mjGEOM_BOX, [zw / 2 - 0.002, sy / 2, foam_h / 2], [0, 0, L - foam_h / 2], shade,
+                  touch=PAD if b.contact else None)
+            if b.contact:
+                hx, hy = zw / 2 - 0.012, sy / 2 - 0.012
+                grid = [(hx * i / 2, hy * j / 2) for i in (-2, -1, 0, 1, 2) for j in (-2, -1, 0, 1, 2)]
+                b.suction.append((pad.name, (0.0, 0.0, L), grid, "foam"))
 
 
 # --------------------------------------------------------------------------- jaw / clamp (slide fingers)
@@ -112,20 +146,24 @@ def _finger(tool, side: int, g: G.GripperSpec, b: GripperBuild, z0: float, look:
     b.finger_joints.append(name + "_joint")
     L = g.length
     s = side
+    # contact mode: the rubber pad stands 1.5 mm proud of the finger so it is what touches the part
+    proud, pad, steel = (0.0015, PAD, STEEL_TOUCH) if b.contact else (0.0, None, None)
     if look == "jaw":
         t, w = 0.012, g.pad[0]
         tip = L + 0.015
-        _geom(f, GEOM.mjGEOM_BOX, [w / 2, t / 2, (tip - z0) / 2], [0, s * t / 2, (z0 + tip) / 2], STEEL)
-        _geom(f, GEOM.mjGEOM_BOX, [w / 2, 0.003, g.pad[1] / 2], [0, s * 0.003, L], RUBBER)
+        _geom(f, GEOM.mjGEOM_BOX, [w / 2, t / 2, (tip - z0) / 2], [0, s * t / 2, (z0 + tip) / 2], STEEL, touch=steel)
+        _geom(f, GEOM.mjGEOM_BOX, [w / 2, 0.003, g.pad[1] / 2], [0, s * (0.003 - proud), L], RUBBER, touch=pad)
         return f
     # clamp: tall side plate with tines tucking under the sack
     t, w = 0.014, g.pad[0]
     bottom = L + 0.13
-    _geom(f, GEOM.mjGEOM_BOX, [w / 2, t / 2, (bottom - z0) / 2], [0, s * t / 2, (z0 + bottom) / 2], list(g.color))
+    _geom(f, GEOM.mjGEOM_BOX, [w / 2, t / 2, (bottom - z0) / 2], [0, s * t / 2, (z0 + bottom) / 2], list(g.color),
+          touch=steel)
     for k in range(4):
         x = -w / 2 + 0.05 + k * (w - 0.1) / 3
+        # tines: looks only — they sit at a fixed depth, so on a taller sack they'd crush it into the plate
         _geom(f, GEOM.mjGEOM_BOX, [0.015, 0.035, 0.006], [x, -s * 0.03, bottom - 0.006], STEEL)
-    _geom(f, GEOM.mjGEOM_BOX, [w / 2 - 0.02, 0.003, 0.05], [0, s * 0.003, L + 0.07], RUBBER)
+    _geom(f, GEOM.mjGEOM_BOX, [w / 2 - 0.02, 0.003, 0.05], [0, s * (0.003 - proud), L + 0.07], RUBBER, touch=pad)
     return f
 
 
@@ -142,14 +180,24 @@ def _slide_gripper(spec: mujoco.MjSpec, tool, g: G.GripperSpec, b: GripperBuild)
         beam_z = L - 0.035
         _geom(tool, GEOM.mjGEOM_CYLINDER, [0.035, (beam_z - 0.03) / 2], [0, 0, (beam_z + 0.03) / 2], STEEL)
         _geom(tool, GEOM.mjGEOM_BOX, [0.05, g.stroke / 2 + 0.04, 0.025], [0, 0, beam_z], list(g.color))
-        _geom(tool, GEOM.mjGEOM_BOX, [g.pad[0] / 2 - 0.03, g.pad[1] / 2, 0.006], [0, 0, L - 0.006], DARK)   # clamp plate
+        _geom(tool, GEOM.mjGEOM_BOX, [g.pad[0] / 2 - 0.03, g.pad[1] / 2, 0.006], [0, 0, L - 0.006], DARK,   # clamp plate
+              touch=STEEL_TOUCH if b.contact else None)
         _geom(tool, GEOM.mjGEOM_BOX, [g.pad[0] / 2 - 0.03, 0.012, 0.012], [0, 0, L - 0.024], STEEL)
         z0 = beam_z - 0.02
     for side in (1, -1):
         _finger(tool, side, g, b, z0, g.look)
+    # the fingers are geared together (rack and pinion): they open and close symmetrically, so a
+    # squeezed part can't slide sideways in the jaws taking both fingers with it
+    spec.add_equality(type=mujoco.mjtEq.mjEQ_JOINT, name1=b.finger_joints[0], name2=b.finger_joints[1],
+                      objtype=mujoco.mjtObj.mjOBJ_JOINT, data=[0, 1, 0, 0, 0] + [0] * 7, solref=[0.005, 1.0])
     for j in b.finger_joints:
         a = spec.add_actuator(name=j.replace("_joint", "_act"), target=j, trntype=mujoco.mjtTrn.mjTRN_JOINT)
-        a.set_to_position(kp=400.0, dampratio=1.0)      # fingers only animate: nothing to squeeze
+        if b.contact:
+            # squeeze with the rated force: saturated whenever the finger is held 5+ mm short of its target
+            a.set_to_position(kp=g.force_n / 0.005, dampratio=1.0)
+            a.forcelimited, a.forcerange = True, [-g.force_n, g.force_n]
+        else:
+            a.set_to_position(kp=400.0, dampratio=1.0)      # fingers only animate: nothing to squeeze
         a.ctrlrange = [0, g.stroke / 2]
         b.fingers.append(a.name)
 
@@ -166,8 +214,11 @@ def _robotiq(spec: mujoco.MjSpec, tool, g: G.GripperSpec, b: GripperBuild) -> No
         if body.name != "world":
             body.gravcomp = 1.0
             b.bodies.append("2f85/" + body.name)
-    for geom in gs.geoms:                          # Menagerie's collision geoms: visual only here
-        geom.contype = geom.conaffinity = 0
+    for geom in gs.geoms:
+        # Menagerie's collision geoms are visual only here — except, in contact mode, the finger
+        # pads (the links' convex hulls bulge into the gap and would land on top of the part)
+        pad = b.contact and (geom.contype or geom.conaffinity) and "pad" in (geom.name or "")
+        geom.contype, geom.conaffinity = (4, 1) if pad else (0, 0)
     act = gs.actuators[0].name
     gs.option.impratio, gs.option.cone = spec.option.impratio, spec.option.cone   # the cell's options win
     # Menagerie's fingers close along its X; turn it 90° so they close along the tool's Y

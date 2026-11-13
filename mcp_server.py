@@ -47,7 +47,8 @@ server = MCPServer(
         "Grippers: every robot starts with a single vacuum cup; mount_gripper swaps it (4-cup vacuum or foam "
         "pad for cartons, parallel jaw / Robotiq 2F-85 for bottles, cans and machined parts, bag clamp for "
         "sacks) and re-fits existing picks. The run report gives each carry's peak grip load (% of what the "
-        "gripper can hold); grasp mode 'physical' makes parts really slip when it exceeds 100 %. "
+        "gripper can hold); grasp mode 'physical' makes parts really slip when it exceeds 100 %, and "
+        "'contact' holds by finger friction / a vacuum seal model only (no weld). "
         "Palletizing: add_conveyor brings parts (a carton by default) to an end stop with a photo-eye; "
         "add_pallet; then palletize(pattern, layers) writes ONE program card that stacks the whole pallet "
         "(column / interlock / pinwheel, or your own layout). preview_pallet compares patterns without "
@@ -359,8 +360,10 @@ def mount_gripper(gripper: str | None = None, robot: str | None = None, grasp_mo
     gripper: vacuum_cup | vacuum_quad (4 cups, cartons) | vacuum_foam (2-zone foam pad, cartons / packs /
     sacks) | jaw (parallel jaw, 0-120 mm) | robotiq_2f85 (0-85 mm) | bag_clamp (sacks) | custom_… (see
     import_gripper; list_library lists them all with weight, stroke and rated load). grasp_mode: 'assisted'
-    (demo default: holds whatever it closes on) or 'physical' (lets go when the load exceeds what the
-    cups / fingers can hold — slips show in run_program's report). tcp_* override the tool centre point (mm
+    (demo default: holds whatever it closes on), 'physical' (lets go when the load exceeds what the
+    cups / fingers can hold — slips show in run_program's report) or 'contact' (no weld at all: fingers
+    squeeze with their rated force and hold by friction, cups pull only while they seal flat on a face
+    they fully cover — misses and slips are pure physics; used for AI grasp training). tcp_* override the tool centre point (mm
     from the flange), mass_kg the gripper's weight. Existing pick & place steps are re-fitted (a jaw grips
     lower and may turn 90° to fit the part). The gripper's weight counts against the robot's payload."""
     args: dict = {"robot": robot}

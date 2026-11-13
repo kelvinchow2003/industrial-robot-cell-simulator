@@ -427,7 +427,9 @@ class Inspector(QFrame):
         modes.addWidget(QLabel("Grasp", objectName="subtle"))
         for key, txt, tip in (("assisted", "Assisted", "Holds whatever it closes on — the demo default"),
                               ("physical", "Physical", "Lets go when the load is more than the cups / fingers "
-                                                       "can hold — for engineering checks")):
+                                                       "can hold — for engineering checks"),
+                              ("contact", "Contact", "No weld: fingers hold by friction, cups by suction only "
+                                                     "where they seal — what AI grasp training uses")):
             b = QPushButton(txt, objectName="chip", checkable=True, autoExclusive=True)
             b.setToolTip(tip)
             b.setMinimumWidth(b.fontMetrics().horizontalAdvance(txt) + 26)

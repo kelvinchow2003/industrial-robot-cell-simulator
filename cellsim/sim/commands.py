@@ -414,7 +414,8 @@ class MountGripper(Command):
     summary: ClassVar[str] = ("Mount a gripper on a robot's flange and/or configure it. `gripper` = library key "
                               "(vacuum_cup, vacuum_quad, vacuum_foam, jaw, robotiq_2f85, bag_clamp, custom_…); "
                               "omit it to keep the current one. `mode` = 'assisted' (weld when it closes on a "
-                              "part — demo default) or 'physical' (vacuum adhesion / finger friction only). "
+                              "part — demo default), 'physical' (a weld that lets go above what the cups / fingers "
+                              "hold) or 'contact' (no weld: finger friction and a vacuum seal model). "
                               "`tcp` = [x, y, z] m from the flange, `mass` = kg (override the gripper's own). "
                               "Existing pick & place steps are re-fitted to the new gripper.")
     robot: str | None = None

@@ -96,12 +96,18 @@ class ProgramRunner:
         """Per-physics-step control callback (see ``Engine.step``)."""
         t = engine.time - self.t0
         dt = engine.model.opt.timestep
-        while engine.drops:                               # physical grips that let go last step
-            _, rid, part, why = engine.drops.pop(0)
+        while engine.drops:                               # physical / contact grips that let go last step
+            _, rid, part, why, *kind = engine.drops.pop(0)
             if self._holding.get(rid) == part:
                 del self._holding[rid]
-            self.log.append(RunEvent(t, rid, "dropped", self._sid.get(rid, ""), part,
-                                     f"{self._name(part)} {why}", box=self._box.get(rid)))
+            kind = kind[0] if kind else "dropped"
+            if kind == "missed":                          # contact mode: the grip never took hold
+                self.log = [e for e in self.log if not (e.kind == "grip" and e.robot == rid and e.part == part
+                                                        and e.step == self._sid.get(rid))]
+                why = f"Closed on {self._name(part)} but {why}"
+            else:
+                why = f"{self._name(part)} {why}"
+            self.log.append(RunEvent(t, rid, kind, self._sid.get(rid, ""), part, why, box=self._box.get(rid)))
         for rid, plan in self.plans.items():
             if rid not in engine._qadr:
                 continue
