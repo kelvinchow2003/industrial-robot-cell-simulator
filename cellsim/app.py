@@ -5,7 +5,7 @@ Desktop app entry point.
     python -m cellsim.app --api             # also expose the local API for Claude
     python -m cellsim.app --selftest DIR    # scripted run: drag & drop, screenshots, stats
 
-Layout (PLAN §2.1): a top bar with the four modes, the library on the left,
+Layout (PLAN §2.1): a top bar with the modes, the library on the left,
 the 3D scene in the middle (always big, with floating view tools / HUD /
 hints), the Inspector on the right.
 
@@ -15,6 +15,8 @@ hints), the Inspector on the right.
                where it goes (``ui/program_view.py``).
 * **Run**      play / pause / next step / speed / loop, a timeline you can
                scrub, cycle time and throughput; editing is locked.
+* **Train**    record training data for AI picking: random scenes, expert
+               episodes, LeRobot datasets and an episode browser (``ui/data_panel.py``).
 * **Present**  full screen, big title, cycle time, slow camera orbit, looping.
 """
 from __future__ import annotations
@@ -36,6 +38,7 @@ from .api.server import ApiServer
 from .session import Session
 from .sim.cell import Cell
 from .sim.commands import CommandError
+from .ui.data_panel import DataPanel
 from .ui.inspector import Inspector
 from .ui.library_panel import LibraryPanel
 from .ui.program_inspector import ProgramInspector
@@ -46,7 +49,7 @@ from .ui.run_bar import RunBar
 from .ui.theme import STYLE
 from .ui.viewport import MujocoViewport, default_format
 
-MODES = ["Build", "Program", "Run", "Present"]
+MODES = ["Build", "Program", "Run", "Train", "Present"]
 
 
 def demo_cell() -> Cell:
@@ -129,11 +132,13 @@ class MainWindow(QMainWindow):
         self.viewport.program = self.program_view
         self.inspector = Inspector(session)
         self.program_inspector = ProgramInspector(session, self.pstate)
+        self.data_panel = DataPanel()
         body.addWidget(self.library)
         body.addWidget(self.program_panel)
         body.addWidget(self.viewport, 1)
         body.addWidget(self.inspector)
         body.addWidget(self.program_inspector)
+        body.addWidget(self.data_panel)
         root.addLayout(body, 1)
         self.strip = ProgramStrip(session, self.pstate)
         self.runbar = RunBar(session)
@@ -152,6 +157,8 @@ class MainWindow(QMainWindow):
         self.viewport.cad_dropped.connect(self.import_cad)
         for w in (self.program_panel, self.strip, self.program_inspector):
             w.status.connect(self._hint)
+        self.data_panel.status.connect(self._hint)
+        self.data_panel.preview_requested.connect(self.preview_scene)
         self.program_inspector.add_waypoint_requested.connect(self.program_view.add_waypoint)
         self.pstate.changed.connect(self.viewport.update)
 
@@ -205,6 +212,7 @@ class MainWindow(QMainWindow):
             b = _btn(m, "mode", {"Build": "Place robots, stands, pallets and parts",
                                  "Program": "Teach the robot: drag the tool, or click a part then where it goes",
                                  "Run": "Play the cell; editing is locked",
+                                 "Train": "Record training data for AI picking: random scenes, the robot as teacher",
                                  "Present": "Full-screen demo view (F5, Esc to leave)"}[m])
             b.setCheckable(True)
             b.clicked.connect(lambda _=False, m=m: self.set_mode(m))
@@ -306,7 +314,7 @@ class MainWindow(QMainWindow):
             self._mode_before_present = prev
         self.mode = mode
         self.mode_buttons.get(mode, self.mode_buttons["Build"]).setChecked(True)
-        build, program, run, present = (mode == m for m in MODES)
+        build, program, run, train, present = (mode == m for m in MODES)
         if (build or program) and prev in ("Run", "Present"):
             self.session.pause()            # editing starts from t = 0 again
             self.session.reset()
@@ -316,7 +324,10 @@ class MainWindow(QMainWindow):
         self.inspector.setVisible(build)
         self.program_inspector.setVisible(program)
         self.strip.setVisible(program)
-        self.runbar.setVisible(run)
+        self.runbar.setVisible(run or train)
+        self.data_panel.setVisible(train)
+        if train:
+            self.data_panel.refresh()
         self.centralWidget().layout().itemAt(0).widget().setVisible(not present)
         self.viewport.editable = build
         self.program_view.set_active(program)
@@ -328,7 +339,7 @@ class MainWindow(QMainWindow):
                 self.pstate.set_robot(obj.id)
         self.view_tools.setVisible(not present)
         self.hud.setVisible(not present)
-        self.hint.setVisible(build or program)
+        self.hint.setVisible(build or program or train)
         self.present.setVisible(present)
         self.present_esc.setVisible(present)
         if present:
@@ -343,7 +354,9 @@ class MainWindow(QMainWindow):
                              "R rotate  ·  Ctrl+D duplicate  ·  Delete  ·  Ctrl+Z undo",
                     "Program": "Click a part, then where it should go  ·  or grab the blue handle on the tool "
                                "and drag  ·  Space adds a waypoint  ·  ▶ Play runs it",
-                    "Run": "", "Present": ""}[mode])
+                    "Run": "", "Present": "",
+                    "Train": "Preview scene shows one random scene here (▶ to watch the robot)  ·  "
+                             "Record makes many of them into training data"}[mode])
         self._update_empty()
         QTimer.singleShot(0, self._place_overlays)
         QTimer.singleShot(50, self._place_overlays)
@@ -362,7 +375,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ actions
     def _hint(self, text: str) -> None:
         self.hint_lbl.setText(text)
-        self.hint.setVisible(bool(text) and self.mode in ("Build", "Program"))
+        self.hint.setVisible(bool(text) and self.mode in ("Build", "Program", "Train"))
         self.hint.adjustSize()
         self.hint.move(14, self.viewport.height() - self.hint.height() - 14)
 
@@ -371,6 +384,8 @@ class MainWindow(QMainWindow):
         if self.mode in ("Build", "Program"):
             self.set_mode("Run")
             self.session.start_run()
+        elif self.mode == "Train" and (self.session.runner is None or self.session.finished):
+            self.session.start_run()                # Train mode plays in place (the Data panel stays)
         elif self.session.playing:
             self.session.pause()
         else:
@@ -506,6 +521,20 @@ class MainWindow(QMainWindow):
         self._hint(f"AI pick: {res['summary']}" + (f"  ·  ⚠ {sp.reason}" if sp is not None and sp.level != "ok"
                                                     else "  ·  press ▶ in Run mode to watch it"))
         return res["step"]
+
+    def preview_scene(self, template: str, seed: int, family: str = "mixed") -> dict | None:
+        """Load one random training scene into the 3D view (undoable)."""
+        try:
+            res = self.session.stack.run("random_scene", {"template": template, "seed": seed, "family": family})
+        except CommandError as e:
+            self._hint(str(e))
+            return None
+        self.viewport.set_selected(None)
+        self.viewport.frame()
+        t = res["task"]
+        self._hint(f"Seed {seed}: “{t['instruction']}”  ·  ▶ to watch the robot do it  ·  Ctrl+Z brings your "
+                   "cell back")
+        return res
 
     def import_gripper(self, robot: str | None = None, path: str | None = None) -> str | None:
         """Custom gripper wizard; the gripper becomes a library tile and is mounted on
@@ -1241,6 +1270,104 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
         vp.repaint()
         shot("32_ai_pick_done.png")
 
+    def step_train():
+        st = stats.setdefault("train", {})
+        win.set_mode("Train")
+        shot("33_train_mode.png")
+        dp = win.data_panel
+        dp.template.setCurrentIndex(dp.template.findData("pick_colour"))
+        dp.family.setCurrentIndex(dp.family.findData("can"))
+        dp.preview_btn.click()
+        QApplication.processEvents()
+        st["preview_cell"] = s.cell.name
+        st["preview_task"] = s.stack._undo[-1]._task["instruction"] if s.stack._undo else None
+        vp.frame()
+        shot("34_train_preview.png")
+        s.stack.undo()                                     # the cell comes back
+        st["undo_restores_cell"] = s.cell.name != st["preview_cell"]
+        dp.episodes.setValue(2)
+        dp.more_btn.setChecked(True)
+        dp.fps.setCurrentIndex(dp.fps.findData(5))
+        dp.workers.setValue(2)
+        dp.name.setEditText("selftest-cans")
+        dp.record_btn.click()
+        QApplication.processEvents()
+        shot("35_train_recording.png")
+        st["t0"] = time.perf_counter()
+
+    def step_train_wait():
+        from .sim import datasets
+        st = stats["train"]
+        j = datasets.job()
+        if j is not None and j.running and time.perf_counter() - st["t0"] < 240:
+            plan.insert(0, (1000, guard(step_train_wait)))  # check again in a second
+            return
+        st["job"] = j.status() if j else None
+        st["record_s"] = round(time.perf_counter() - st["t0"], 1)
+        dp = win.data_panel
+        dp._poll()
+        dp.more_btn.setChecked(False)
+        dp.show_tab(1)
+        dp.refresh(select="selftest-cans")
+        dp.ep_list.setCurrentRow(0)
+        dp.slider.setValue(dp.slider.maximum() * 2 // 5)
+        st["episodes_listed"] = dp.ep_list.count()
+        st["frames"] = len(dp._frames)
+        shot("36_train_episode.png")
+        dp._set_camera("wrist")
+        dp.slider.setValue(dp.slider.maximum() * 2 // 5)
+        shot("37_train_episode_wrist.png")
+        # Phase 6c: train a (tiny) pick-point model from the Train tab, then evaluate it
+        from .sim import models
+        st["training_ready"] = models.available()[0]
+        dp.show_tab(2)
+        tp = dp.train_page
+        tp.refresh()
+        tp.dataset.setCurrentText("selftest-cans")
+        tp.kind.setCurrentIndex(tp.kind.findData("pickpoint"))
+        tp.more_btn.setChecked(True)
+        tp.steps.setValue(60)
+        tp.batch.setValue(8)
+        tp.name.setText("selftest-pp")
+        if st["training_ready"]:
+            tp.train_btn.click()
+        st["t1"] = time.perf_counter()
+        QApplication.processEvents()
+        shot("38_train_training.png")
+
+    def step_train_model_wait():
+        from .sim import models
+        st = stats["train"]
+        j = models.job()
+        if j is not None and j.running and time.perf_counter() - st["t1"] < 400:
+            plan.insert(0, (1000, guard(step_train_model_wait)))
+            return
+        dp = win.data_panel
+        dp.train_page.poll()
+        st["train_job"] = j.status() if j else None
+        shot("39_train_done.png")
+        dp.show_tab(3)
+        ep = dp.eval_page
+        ep.refresh()
+        ep.model.setCurrentText("selftest-pp")
+        ep.scenes.setValue(2)
+        if st["training_ready"] and st["train_job"] and st["train_job"]["status"] == "done":
+            ep.eval_btn.click()
+        st["t2"] = time.perf_counter()
+
+    def step_eval_wait():
+        from .sim import models
+        st = stats["train"]
+        j = models.job()
+        if j is not None and j.running and time.perf_counter() - st["t2"] < 400:
+            plan.insert(0, (1000, guard(step_eval_wait)))
+            return
+        ep = win.data_panel.eval_page
+        ep.poll()
+        st["eval_job"] = j.status() if j else None
+        st["eval_rows"] = ep.list.count()
+        shot("40_evaluate.png")
+
     def step_present():
         vp.frame()
         win.set_mode("Present")
@@ -1292,13 +1419,14 @@ def _selftest(win: MainWindow, app: QApplication, out: Path) -> None:
             (800, guard(step_tool_drag)), (800, guard(step_run)), (2500, guard(step_run_mid)),
             (9000, guard(step_run_end)),
             (800, guard(step_parts)), (800, guard(step_grippers)), (800, guard(step_palletizing)),
-            (800, guard(step_ai_pick)),
+            (800, guard(step_ai_pick)), (800, guard(step_train)), (1500, guard(step_train_wait)),
+            (800, guard(step_train_model_wait)), (1000, guard(step_eval_wait)),
             (800, guard(step_present)), (2500, step_finish)]
 
-    def chain(i=0):
-        if i < len(plan):
-            delay, fn = plan[i]
-            QTimer.singleShot(delay, lambda: (fn(), chain(i + 1)))
+    def chain():
+        if plan:
+            delay, fn = plan.pop(0)
+            QTimer.singleShot(delay, lambda: (fn(), chain()))
     chain()
 
 
@@ -1310,7 +1438,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     QSurfaceFormat.setDefaultFormat(default_format())
+    if sys.platform == "win32":                 # taskbar: CellSim's own icon and group, not Python's
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CellSim.App")
     app = QApplication(sys.argv[:1])
+    app.setApplicationName("CellSim")
+    icon = Path(__file__).resolve().parents[1] / "assets" / "ui" / "cellsim.ico"
+    if icon.exists():
+        from PySide6.QtGui import QIcon
+        app.setWindowIcon(QIcon(str(icon)))
     app.setStyleSheet(STYLE)
     session = Session(Cell.load(args.cell) if args.cell else demo_cell())
     win = MainWindow(session)

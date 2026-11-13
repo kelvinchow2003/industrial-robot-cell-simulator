@@ -84,6 +84,40 @@ class NewCell(Command):
         cell.replace_with(Cell.from_dict(self._before))
 
 
+@register
+@dataclass
+class RandomScene(Command):
+    name: ClassVar[str] = "random_scene"
+    summary: ClassVar[str] = ("Replace the cell with a random training scene (see list_scene_templates): a UR10e with a "
+                              "contact-mode gripper, parts on a table, a second table, a table camera and a wrist "
+                              "camera, and the teacher's pick & place program. Same template + seed = same scene.")
+    template: str = "pick_place"
+    seed: int = 0
+    family: str = "mixed"
+    grasp_noise_mm: float = 0.0
+    _before: dict | None = None
+    _after: dict | None = None
+    _task: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import scenes
+        self._before = cell.to_dict()
+        if self._after is None:
+            try:
+                sc = scenes.build(self.template, int(self.seed), self.family, float(self.grasp_noise_mm))
+            except (ValueError, KeyError) as e:
+                raise CommandError(str(e.args[0]) if e.args else str(e)) from None
+            self._after, self._task = sc.cell.to_dict(), sc.task
+        cell.replace_with(Cell.from_dict(self._after))
+        return {"name": cell.name, "task": dict(self._task)}
+
+    def undo(self, cell: Cell) -> None:
+        cell.replace_with(Cell.from_dict(self._before))
+
+    def label(self) -> str:
+        return "Random scene"
+
+
 def _unique_name(cell: Cell, base: str) -> str:
     names = {o.name for o in cell.objects.values()}
     if base not in names:

@@ -1,4 +1,5 @@
 """One clean, flat light theme (from the approved mockups)."""
+from pathlib import Path
 
 ACCENT = "#1f6feb"
 TEXT = "#1f2933"
@@ -6,6 +7,8 @@ MUTED = "#6b7785"
 BORDER = "#e3e6ea"
 PANEL = "#ffffff"
 BG = "#f4f5f7"
+#: the tick drawn in a checked checkbox (Qt style sheets want forward slashes)
+CHECK = (Path(__file__).resolve().parents[2] / "assets" / "ui" / "check.svg").as_posix()
 
 STYLE = f"""
 * {{ font-family: 'Segoe UI'; font-size: 10pt; color: {TEXT}; }}
@@ -42,6 +45,17 @@ QFrame#panelLeft {{ background: {PANEL}; border-right: 1px solid {BORDER}; }}
 QFrame#panelRight {{ background: {PANEL}; border-left: 1px solid {BORDER}; }}
 QLabel#h1 {{ font-weight: 700; font-size: 11pt; }}
 QLabel#section {{ color: {MUTED}; font-size: 8pt; font-weight: 700; letter-spacing: 1px; }}
+QSpinBox {{ border: 1px solid {BORDER}; border-radius: 7px; padding: 0px 8px 0px 6px; min-height: 30px;
+            background: {PANEL}; }}
+QSpinBox:focus {{ border-color: {ACCENT}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 16px; border: none; }}
+QListWidget#dataList {{ border: 1px solid {BORDER}; border-radius: 8px; background: {PANEL}; outline: none;
+                        padding: 2px; }}
+QListWidget#dataList::item {{ padding: 4px 6px; border-radius: 6px; }}
+QListWidget#dataList::item:hover {{ background: #f5f8ff; }}
+QListWidget#dataList::item:selected {{ background: #eef4ff; color: {TEXT}; }}
+QProgressBar {{ border: none; border-radius: 3px; background: #e3e6ea; }}
+QProgressBar::chunk {{ border-radius: 3px; background: {ACCENT}; }}
 QDoubleSpinBox {{ border: 1px solid {BORDER}; border-radius: 7px; padding: 0px 8px 0px 4px; min-height: 30px;
                   background: {PANEL}; }}
 QLineEdit, QComboBox {{ border: 1px solid {BORDER}; border-radius: 7px; padding: 5px 8px;
@@ -95,7 +109,12 @@ QSlider::groove:horizontal {{ height: 4px; background: #e3e6ea; border-radius: 2
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -6px 0; border-radius: 7px; background: {PANEL};
                               border: 2px solid {ACCENT}; }}
-QCheckBox {{ spacing: 6px; }}
+QCheckBox {{ spacing: 6px; background: transparent; }}
+QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid #b9c0c9; border-radius: 4px; background: {PANEL}; }}
+QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{CHECK}"); }}
+QCheckBox::indicator:disabled {{ background: #eef0f3; border-color: {BORDER}; }}
+QCheckBox::indicator:checked:disabled {{ background: #a9b1bb; border-color: #a9b1bb; }}
 
 /* overlays on the 3D view */
 QFrame#float {{ background: rgba(255,255,255,0.94); border: 1px solid {BORDER}; border-radius: 10px; }}

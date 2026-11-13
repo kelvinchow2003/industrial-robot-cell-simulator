@@ -210,3 +210,22 @@ def colour_name(obj) -> str:
     """The plain colour word for a part ("brown" carton, "red" can…)."""
     rgb = np.array(parts.color(obj.params, obj.kind)[:3], float)
     return min(_NAMED, key=lambda k: float(np.sum((np.array(_NAMED[k]) - rgb) ** 2)))
+
+
+def project(engine, camera: str, points, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+    """Where world points land in ``camera``'s image (pixels, (N, 2)) and whether each is in view
+    (in front of the camera and inside the image). Uses the live camera pose (call after mj_forward)."""
+    m, d = engine.model, engine.data
+    cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, camera)
+    if cid < 0:
+        raise ValueError(f"Camera '{camera}' isn't in the simulation")
+    R, t = d.cam_xmat[cid].reshape(3, 3), d.cam_xpos[cid]
+    f = (height / 2) / np.tan(np.radians(float(m.cam_fovy[cid])) / 2)
+    pc = (np.asarray(points, float).reshape(-1, 3) - t) @ R          # camera frame (looks along -z)
+    z = -pc[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = width / 2 + f * pc[:, 0] / z
+        v = height / 2 - f * pc[:, 1] / z
+    px = np.column_stack([u, v])
+    ok = (z > 1e-3) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    return px, ok

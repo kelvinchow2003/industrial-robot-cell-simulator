@@ -30,7 +30,7 @@ ARM_ARMATURE = 1.0e4
 WORLD_TEMPLATE = """
 <mujoco model={name}>
   <compiler angle="radian" autolimits="true"/>
-  <option timestep="{timestep}" integrator="implicitfast" cone="elliptic"/>
+  <option timestep="{timestep}" integrator="implicitfast" cone="elliptic" impratio="10"/>
   <visual>
     <global offwidth="2560" offheight="1600" azimuth="135" elevation="-22"/>
     <quality shadowsize="4096" offsamples="4"/>
@@ -253,6 +253,13 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
             # suction "follows" an arm that jiggles and creeps away. Huge reflected inertia makes
             # the arm as stiff as the real one is to a part; it never changes how it is driven.
             j.armature = ARM_ARMATURE
+        for g in child.geoms:
+            # The same reason: a driven arm can't be pushed back by a table it passes through, so the
+            # solver would shake it instead (and the gripper with it — friction-held parts got dragged
+            # off). Arm links only touch movable parts (conaffinity 3, see parts.contact_attrs);
+            # reaching into furniture is the planner's business.
+            if g.contype == 2:
+                g.conaffinity = 0
         joint_names = [j.name for j in child.joints]       # arm only: read BEFORE the gripper is added,
         actuator_names = [a.name for a in child.actuators]  # and before attach renames them in place
         gb = add_gripper(child, obj.params)
@@ -294,4 +301,25 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
 
 def build_model(cell: Cell) -> tuple[mujoco.MjModel, BuildInfo, mujoco.MjSpec]:
     spec, info = build_spec(cell)
-    return spec.compile(), info, spec
+    model = spec.compile()
+    if cell.lighting:
+        apply_lighting(model, cell.lighting)
+    return model, info, spec
+
+
+def apply_lighting(model: mujoco.MjModel, lt: dict) -> None:
+    """Scene lighting from the randomiser: ``key`` / ``fill`` / ``ambient`` scale the studio lights,
+    ``azimuth`` (rad) turns the key light about the vertical, ``tint`` = rgb multiplier."""
+    tint = np.asarray(lt.get("tint", [1.0, 1.0, 1.0]), float)
+    for name, k in (("key", lt.get("key", 1.0)), ("fill", lt.get("fill", 1.0))):
+        i = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_LIGHT, name)
+        if i < 0:
+            continue
+        model.light_diffuse[i] = np.clip(model.light_diffuse[i] * float(k) * tint, 0, 1)
+        if name == "key" and lt.get("azimuth"):
+            a = float(lt["azimuth"])
+            c, s_ = np.cos(a), np.sin(a)
+            dx, dy, dz = model.light_dir[i]
+            model.light_dir[i] = [c * dx - s_ * dy, s_ * dx + c * dy, dz]
+    model.vis.headlight.ambient[:] = np.clip(np.asarray(model.vis.headlight.ambient) * float(lt.get("ambient", 1.0)),
+                                             0, 1)

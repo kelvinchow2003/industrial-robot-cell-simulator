@@ -24,7 +24,9 @@ from .cell import Cell, CellObject
 
 DEFAULT_FOV = 58.0                 # vertical field of view (deg)
 DEFAULT_RES = [640, 480]
-WRIST_OFFSET = (0.0, -0.095, 0.05)  # wrist camera in the tool frame (m): beside the gripper, near the flange
+#: wrist camera in the tool frame (m): beside the gripper near the flange, on the tool's -x side —
+#: fingers close along the tool's y, so from here they frame the part instead of hiding it
+WRIST_OFFSET = (-0.095, 0.0, 0.05)
 
 
 def is_camera(obj) -> bool:
@@ -83,7 +85,7 @@ def wrist_rotation(tool_length: float) -> tuple[np.ndarray, np.ndarray]:
     """(position, rotation) of the wrist camera in the tool frame: it looks along the tool,
     just past the TCP (where the part will be), like a real wrist camera."""
     p = np.array(WRIST_OFFSET)
-    return p, look_at(p, [0.0, 0.0, tool_length + 0.4], up=(1.0, 0.0, 0.0))
+    return p, look_at(p, [0.0, 0.0, tool_length + 0.4], up=(0.0, -1.0, 0.0))
 
 
 def names(cell: Cell) -> dict[str, str]:

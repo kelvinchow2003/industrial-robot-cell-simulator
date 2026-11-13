@@ -50,8 +50,12 @@ def is_part(obj) -> bool:
 
 
 def material(params: dict, kind: str = "box") -> dict:
+    """The part's material; ``params["friction"]`` (set by the scene randomiser) overrides its friction."""
     name = params.get("material") or DEFAULT_MATERIAL.get(kind, "cardboard")
-    return MATERIALS.get(name, MATERIALS["cardboard"])
+    m = MATERIALS.get(name, MATERIALS["cardboard"])
+    if params.get("friction") is not None:
+        m = {**m, "friction": float(params["friction"])}
+    return m
 
 
 def check_material(name: str) -> str:
@@ -127,7 +131,9 @@ def _f(v) -> str:
 
 def contact_attrs(params: dict, kind: str) -> str:
     m = material(params, kind)
-    return (f'friction="{m["friction"]:.3g} 0.01 0.001" solref="{m["timeconst"]:.3g} {m["damping"]:.3g}"'
+    # conaffinity 3: parts touch the world (1) and the robot's links (2), which touch nothing else
+    return (f'friction="{m["friction"]:.3g} 0.01 0.001" solref="{m["timeconst"]:.3g} {m["damping"]:.3g}" '
+            'conaffinity="3"'
             + (' solimp="0.7 0.95 0.006"' if kind == "bag" else ""))
 
 

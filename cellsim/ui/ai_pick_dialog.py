@@ -82,6 +82,12 @@ class AiPickDialog(QDialog):
         self.planner.addItem("Auto  ·  " + ("Claude" if ready else "offline (Claude not set up)"), "auto")
         self.planner.addItem("Claude  ·  vision AI", "claude")
         self.planner.addItem("Offline  ·  reads the words", "offline")
+        from ..sim import models as M
+        for m in M.list_models():                       # pick-point models trained in Train mode
+            if m.get("kind") == "pickpoint":
+                ev = m.get("evaluation")
+                self.planner.addItem(f"Model  ·  {m['name']}" + (f" ({round(ev['success_rate'] * 100)} %)" if ev else ""),
+                                     f"model:{m['name']}")
         g.addWidget(QLabel("Camera", objectName="subtle"), 0, 0)
         g.addWidget(self.camera, 0, 1)
         g.addWidget(QLabel("Planner", objectName="subtle"), 1, 0)
@@ -145,7 +151,8 @@ class AiPickDialog(QDialog):
         self.decision = d
         self._show(vision.marked(self.session.engine, d["camera"], 800, 600, highlight=[d["part"], d["target"]]))
         p, t = self.session.engine.part_obj(d["part"]), self.cell.objects.get(d["target"])
-        who = {"claude": "Claude", "offline": "Offline planner"}.get(d["planner"], d["planner"])
+        who = {"claude": "Claude", "offline": "Offline planner",
+               "model": f"Model “{d.get('model')}”"}.get(d["planner"], d["planner"])
         self.answer.setText(f"<b>{p.name} → {t.name}</b><br><span style='color:#4a5664'>{who}: "
                             f"{d.get('reason', '')}</span>")
         self.ok.setEnabled(True)

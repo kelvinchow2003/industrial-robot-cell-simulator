@@ -13,6 +13,9 @@ into a checked pick & place. Planners:
   "nearest", "biggest") from the instruction and matches them against what the
   camera sees. Deterministic; used in tests and when Claude isn't set up.
 * ``auto``    — ``claude`` when it is set up, else ``offline``.
+* ``model:<name>`` — a **pick-point model trained in the app** (Train mode, Phase 6c) looks at
+  the camera image with the instruction and points at the part; the place is read from the
+  words like the offline planner does. It runs in the training environment (``sim/models.py``).
 
 When Claude drives the app through MCP it can be the planner itself: it looks with
 ``get_camera_image`` and passes its choice to ``ai_pick`` (planner ``"mcp"``).
@@ -76,8 +79,8 @@ def ask(engine, instruction: str, camera: str | None = None, planner: str = "aut
     instruction = (instruction or "").strip()
     if not instruction:
         raise AIError("Say what to pick, e.g. “pick the red can and put it on the pallet”")
-    if planner not in PLANNERS or planner == "mcp":
-        raise AIError(f"planner must be one of {', '.join(p for p in PLANNERS if p != 'mcp')}")
+    if (planner not in PLANNERS or planner == "mcp") and not str(planner).startswith("model:"):
+        raise AIError(f"planner must be one of {', '.join(p for p in PLANNERS if p != 'mcp')} or model:<name>")
     try:
         mk = vision.marked(engine, camera)
     except ValueError as e:
@@ -91,6 +94,8 @@ def ask(engine, instruction: str, camera: str | None = None, planner: str = "aut
     if use == "claude":
         d = _ask_claude(mk, instruction, client,
                         {k: cant[v] for k, v in mk.parts.items() if v in cant})
+    elif use.startswith("model:"):
+        d = _ask_model(engine, mk, instruction, use[6:])
     else:
         d = _ask_offline(engine, mk, instruction, robot, cant)
     part = mk.parts.get(str(d["part_mark"]))
@@ -105,7 +110,9 @@ def ask(engine, instruction: str, camera: str | None = None, planner: str = "aut
     if target is None:
         raise AIError("Where should it go? Say “… on the pallet” (or the table, the conveyor…)")
     out = {"instruction": instruction, "part": part, "target": target, "reason": d.get("reason", ""),
-           "planner": use, "model": CLAUDE_MODEL if use == "claude" else "rules", "camera": mk.frame.camera,
+           "planner": "model" if use.startswith("model:") else use,
+           "model": CLAUDE_MODEL if use == "claude" else use[6:] if use.startswith("model:") else "rules",
+           "camera": mk.frame.camera,
            "part_mark": str(d["part_mark"]), "target_mark": str(d.get("target_mark") or ""),
            "marks": {k: v for k, v in [*mk.parts.items(), *mk.places.items()]}}
     xy = free_spot(engine.cell, target, engine.part_obj(part), reserved(engine.cell, target))
@@ -284,7 +291,21 @@ def _ask_offline(engine, mk: vision.Marks, instruction: str, robot: str | None, 
              "lightest": lambda c: float(c[2].params.get("mass", 0))}
     key_fn = next((order[w] for w in ww if w in order), dist)        # default: the nearest one
     key, oid, o = min(cands, key=key_fn)
-    # the place
+    target = _place_for(engine, mk, where, oid, o)
+    reason = (f"{'Only' if len(cands) == 1 else 'Nearest' if key_fn is dist else 'Chosen'} match for "
+              f"“{what.strip()}”: the {vision.colour_name(o)} {o.name.lower()} (mark {key})"
+              + (f", onto {engine.cell.objects[mk.places[target]].name} (mark {target})" if target else ""))
+    return {"part_mark": key, "target_mark": target or "", "reason": reason}
+
+
+def _split(instruction: str) -> tuple[str, str]:
+    text = instruction.lower()
+    m = _SPLIT.search(text)
+    return (text[:m.start()], text[m.end():]) if m else (text, "")
+
+
+def _place_for(engine, mk: vision.Marks, where: str, oid: str, o) -> str | None:
+    """The place mark the words after "on / to / onto…" name (None if they name none)."""
     tw = _words(where)
     here = snapping.support_under(engine.cell, o.pose.pos, exclude={oid}, below=o.pose.pos[2] + 0.01) \
         if oid in engine.cell.objects else None
@@ -304,11 +325,41 @@ def _ask_offline(engine, mk: vision.Marks, instruction: str, robot: str | None, 
             score -= 4 if "other" in tw else 1                  # …and never for "the other table"
         if score > best_score:
             best_t, best_score = k, score
-    target = best_t
-    reason = (f"{'Only' if len(cands) == 1 else 'Nearest' if key_fn is dist else 'Chosen'} match for "
-              f"“{what.strip()}”: the {vision.colour_name(o)} {o.name.lower()} (mark {key})"
-              + (f", onto {engine.cell.objects[mk.places[target]].name} (mark {target})" if target else ""))
-    return {"part_mark": key, "target_mark": target or "", "reason": reason}
+    return best_t
+
+
+def _ask_model(engine, mk: vision.Marks, instruction: str, name: str) -> dict:
+    """A trained pick-point model points at the part; the words say where it goes."""
+    from . import models
+    try:
+        u, v = models.predictor(name).point(mk.frame.rgb, instruction)
+    except ValueError as e:
+        raise AIError(f"The model '{name}' couldn't answer: {e}") from None
+    h, w = mk.frame.objects.shape
+    x, y = int(np.clip(u * w, 0, w - 1)), int(np.clip(v * h, 0, h - 1))
+    # the part under the pixel — or, if it hit a gap, the visible part nearest it (within 25 px)
+    oid = None
+    idx = int(mk.frame.objects[y, x])
+    if idx >= 0 and mk.frame.ids[idx] in mk.parts.values():
+        oid = mk.frame.ids[idx]
+    else:
+        best = None
+        for pid in mk.parts.values():
+            px = mk.frame.pixels_of(pid)
+            if len(px):
+                d = float(np.min(np.hypot(px[:, 0] - x, px[:, 1] - y)))
+                if d < 25 and (best is None or d < best[0]):
+                    best = (d, pid)
+        oid = best[1] if best else None
+    if oid is None:
+        raise AIError(f"The model '{name}' pointed at nothing it can pick (at {u:.2f}, {v:.2f} of the image)")
+    key = mk.mark_of(oid)
+    o = engine.part_obj(oid)
+    _, where = _split(instruction)
+    target = _place_for(engine, mk, where, oid, o)
+    return {"part_mark": key, "target_mark": target or "",
+            "reason": f"The model “{name}” pointed at the {vision.colour_name(o)} {o.name.lower()} (mark {key})"
+                      + (f"; going onto {engine.cell.objects[mk.places[target]].name}" if target else "")}
 
 
 # --------------------------------------------------------------------------- where on the place

@@ -58,7 +58,12 @@ server = MCPServer(
         "AI picking: add_camera (overhead / side, or a robot's wrist camera) and ai_pick(\"pick the red can and "
         "put it on the pallet\") — a vision planner looks through the camera and the robot's pick & place is "
         "planned from its choice. You can be the planner yourself: get_camera_image shows numbered parts and "
-        "lettered places; then call ai_pick with part= and target=."),
+        "lettered places; then call ai_pick with part= and target=. "
+        "Training data: list_scene_templates, load_random_scene to see one, generate_dataset to record many "
+        "expert episodes (LeRobot format, contact grasping) in the background, dataset_job for progress, "
+        "list_datasets / get_dataset / look_at_episode to inspect them. "
+        "Training: train_model (pickpoint or act) on a dataset, model_job for progress, evaluate_model in unseen "
+        "scenes, list_models / get_model for results; ai_pick(planner='model:<name>') uses a pick-point model."),
 )
 
 _backend: AppBackend | HeadlessBackend | None = None
@@ -576,7 +581,8 @@ def ai_pick(instruction: str, robot: str | None = None, camera: str | None = Non
     """Add an AI pick card: "pick the red can and put it on the pallet". A vision planner looks through
     `camera` and chooses the part and the place; the robot's pick & place is planned from that.
     planner: 'claude' (VLM, needs an Anthropic API key on the PC running the app), 'offline' (reads
-    colour / kind / name / left-right-nearest from the instruction), 'auto' (claude if set up).
+    colour / kind / name / left-right-nearest from the instruction), 'auto' (claude if set up), or
+    'model:<name>' (a pick-point model trained in the app — see list_models).
     To decide yourself, look with get_camera_image and pass part= and target= (object ids).
     step=<id> asks again for an existing card. Returns the decision, its reason and the plan status."""
     args: dict = {"instruction": instruction, "planner": planner, "reason": reason}
@@ -798,6 +804,122 @@ def render_view(width: int = 960, height: int = 600, azimuth_deg: float | None =
               "distance": None if distance_mm is None else distance_mm / 1000}
     _, res = _raw("render_view", params)
     return Image(data=base64.b64decode(res["png_base64"]), format="png")
+
+
+# --------------------------------------------------------------------------- training data (Phase 6b)
+@server.tool()
+def list_scene_templates() -> dict:
+    """The random training-scene templates and part families (each family comes with the gripper made
+    for it). Use them with load_random_scene and generate_dataset."""
+    return _call("list_scene_templates")
+
+
+@server.tool()
+def load_random_scene(template: str = "pick_place", seed: int = 0, family: str = "mixed",
+                      grasp_noise_mm: float = 0) -> dict:
+    """Replace the cell with one random training scene (undoable): a UR10e with a contact-mode gripper,
+    parts on a table, a second table, a table camera, a wrist camera and the teacher's pick & place.
+    The same template + seed always gives the same scene. run_program plays it; render_view or
+    get_camera_image shows it."""
+    return _call("execute", command="random_scene",
+                 args={"template": template, "seed": seed, "family": family, "grasp_noise_mm": grasp_noise_mm})
+
+
+@server.tool()
+def generate_dataset(name: str, episodes: int = 20, template: str = "pick_place", family: str = "mixed",
+                     seed: int = 0, grasp_noise_mm: float = 0, keep_failures: bool = True, fps: int = 10,
+                     width: int = 320, height: int = 240, cameras: list[str] | None = None,
+                     workers: int | None = None) -> dict:
+    """Record expert demonstrations into a LeRobot (v2.1) dataset, in the background: each episode is a
+    random scene (seeds seed, seed+1, …) that the planner does in contact grasp mode while the table and
+    wrist cameras, the joints and the gripper are recorded. Physics decides the outcome (success / missed /
+    dropped / misplaced); failures are kept as negatives unless keep_failures=False. grasp_noise_mm moves
+    the grasp off-centre (σ) for more varied — and some failed — grasps. An existing name gets more
+    episodes. Returns at once: poll dataset_job (about 2-5 s per episode per worker)."""
+    args = dict(name=name, episodes=episodes, template=template, family=family, seed=seed,
+                grasp_noise_mm=grasp_noise_mm, keep_failures=keep_failures, fps=fps, width=width, height=height)
+    if cameras:
+        args["cameras"] = cameras
+    if workers is not None:
+        args["workers"] = workers
+    return _call("generate_dataset", **args)
+
+
+@server.tool()
+def dataset_job(stop: bool = False) -> dict:
+    """Progress of the dataset being generated (episodes written, outcomes, the last scene). stop=True
+    ends it early; what was written stays."""
+    return _call("stop_dataset_job" if stop else "dataset_job")
+
+
+@server.tool()
+def list_datasets() -> dict:
+    """Every recorded dataset: episodes, frames, cameras, success rate, where it is on disk."""
+    return _call("list_datasets")
+
+
+@server.tool()
+def get_dataset(name: str, first: int = 0, count: int = 50) -> dict:
+    """One dataset's summary and its episodes (instruction, outcome, why, seed, grip load…)."""
+    return _call("get_dataset", name=name, first=first, count=count)
+
+
+@server.tool()
+def look_at_episode(name: str, episode: int, camera: str = "top", frames: int = 4):
+    """See one recorded episode: evenly spaced frames from one camera ('top' or 'wrist') side by side,
+    plus its metadata."""
+    _, res = _raw("get_episode", {"name": name, "episode": episode, "camera": camera, "frames": frames})
+    img = Image(data=base64.b64decode(res.pop("png_base64")), format="png")
+    return [img, res]
+
+
+@server.tool()
+def delete_episode(name: str, episode: int) -> dict:
+    """Remove one episode from a dataset (later episodes move up). This deletes files — it can't be undone."""
+    return _call("delete_episode", name=name, episode=episode)
+
+
+# --------------------------------------------------------------------------- training models (Phase 6c)
+@server.tool()
+def train_model(dataset: str, name: str, kind: str = "pickpoint", steps: int | None = None, batch: int = 32) -> dict:
+    """Train an AI model on a recorded dataset, on this PC's GPU, in the background. kind='pickpoint': looks
+    at the table camera with the instruction and points at the part to pick (the planner then moves the
+    arm) — trains in minutes. kind='act': a visuomotor policy (ACT) that drives the arm itself from both
+    cameras — needs hundreds of episodes and an hour or more. Poll model_job; then evaluate_model."""
+    return _call("train_model", dataset=dataset, name=name, kind=kind, steps=steps, batch=batch)
+
+
+@server.tool()
+def model_job(stop: bool = False) -> dict:
+    """Progress of the model being trained or evaluated (step, loss, validation error, time left; or scenes
+    done and success so far). stop=True ends it (training keeps what it has learnt)."""
+    return _call("model_job", stop=stop)
+
+
+@server.tool()
+def evaluate_model(name: str, scenes: int = 20, first_seed: int = 100000) -> dict:
+    """Run a trained model in random scenes it has never seen (seeds from first_seed, never used for
+    recording) with physics deciding each pick. Background job: poll model_job; results in get_model."""
+    return _call("evaluate_model", name=name, scenes=scenes, first_seed=first_seed)
+
+
+@server.tool()
+def list_models() -> dict:
+    """Every trained model: kind, dataset, training time, validation results and its last evaluation
+    (success rate). Also says whether the training environment is installed."""
+    return _call("list_models")
+
+
+@server.tool()
+def get_model(name: str) -> dict:
+    """One model's card and its evaluation, scene by scene (outcome, why, video path)."""
+    return _call("get_model", name=name)
+
+
+@server.tool()
+def delete_model(name: str) -> dict:
+    """Delete a trained model's files (can't be undone)."""
+    return _call("delete_model", name=name)
 
 
 @server.tool()

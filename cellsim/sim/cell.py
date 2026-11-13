@@ -78,6 +78,8 @@ class Cell:
     objects: dict[str, CellObject] = field(default_factory=dict)
     #: robot id -> program dict (see ``program.py``); plain JSON, edited by commands
     programs: dict[str, dict] = field(default_factory=dict)
+    #: scene lighting set by the scene randomiser (``scenes.py``): None = the standard studio light
+    lighting: dict | None = None
     _counter: int = 0
 
     # ---- ids / lookup -------------------------------------------------------
@@ -102,7 +104,8 @@ class Cell:
         return {"format": "cellsim.cell", "version": CELL_FORMAT_VERSION, "name": self.name,
                 "counter": self._counter,
                 "objects": [o.to_dict() for o in self.objects.values()],
-                "programs": copy.deepcopy(self.programs)}
+                "programs": copy.deepcopy(self.programs),
+                **({"lighting": dict(self.lighting)} if self.lighting else {})}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Cell":
@@ -115,6 +118,7 @@ class Cell:
         cell.programs = {rid: copy.deepcopy(p) for rid, p in (d.get("programs") or {}).items()
                          if rid in cell.objects}
         cell._counter = int(d.get("counter", len(cell.objects)))
+        cell.lighting = dict(d["lighting"]) if d.get("lighting") else None
         return cell
 
     def save(self, path: str | Path) -> None:
@@ -128,3 +132,4 @@ class Cell:
         """Swap contents in place (front-ends hold a reference to this object)."""
         self.name, self.objects, self._counter = other.name, other.objects, other._counter
         self.programs = other.programs
+        self.lighting = other.lighting

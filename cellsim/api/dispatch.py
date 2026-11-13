@@ -13,7 +13,11 @@ Methods (all params/results are JSON):
     run_program{seconds}, get_report, export_urscript{robot, path},
     preview_pallet{pallet, source | item, pattern, layers, gap, overhang, layout, layout_even},
     list_cameras, get_camera_image{camera, width, height, marks}, ai_pick{instruction, robot, camera, planner,
-    part, target, reason, step, index}
+    part, target, reason, step, index},
+    list_scene_templates, generate_dataset{name, episodes, template, family, seed, grasp_noise_mm,
+    keep_failures, fps, width, height, cameras, workers, wait}, dataset_job, stop_dataset_job,
+    list_datasets, get_dataset{name, first, count}, get_episode{name, episode, camera, frames},
+    delete_episode{name, episode}
 """
 from __future__ import annotations
 
@@ -46,6 +50,18 @@ def _gripper_row(g) -> dict:
     if g.accepts:
         row["only_for"] = list(g.accepts)
     return row
+
+
+def _runs(on) -> list[list[int]]:
+    """[first, last] frame of every run of True."""
+    out, start = [], None
+    for i, v in enumerate(list(on) + [False]):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            out.append([start, i - 1])
+            start = None
+    return out
 
 
 class Dispatcher:
@@ -328,3 +344,119 @@ class Dispatcher:
         with open(path, "w", encoding="utf-8") as f:
             f.write(self.session.engine.to_xml())
         return {"written": path}
+
+    # ---- training data (Phase 6b) -------------------------------------------------
+    def m_list_scene_templates(self) -> dict:
+        from ..sim import datasets, scenes
+        return {**scenes.describe(), "default_workers": datasets.default_workers()}
+
+    def m_generate_dataset(self, name: str, episodes: int = 20, template: str = "pick_place", family: str = "mixed",
+                           seed: int = 0, grasp_noise_mm: float = 0.0, keep_failures: bool = True, fps: int = 10,
+                           width: int = 320, height: int = 240, cameras: list | None = None,
+                           workers: int | None = None, wait: bool = False) -> dict:
+        """Start recording expert episodes into a LeRobot dataset in the background
+        (``wait`` = block until done). Watch it with dataset_job."""
+        from ..sim import datasets
+        kw = dict(name=name, episodes=int(episodes), template=template, family=family, seed=int(seed),
+                  grasp_noise_mm=float(grasp_noise_mm), keep_failures=bool(keep_failures), fps=int(fps),
+                  size=(int(width), int(height)), cameras=tuple(cameras or datasets.CAMERAS))
+        if workers is not None:
+            kw["workers"] = int(workers)
+        j = datasets.start_job(**kw)
+        if wait:
+            j.wait()
+        return j.status()
+
+    def m_dataset_job(self) -> dict:
+        from ..sim import datasets
+        j = datasets.job()
+        return j.status() if j else {"status": "idle"}
+
+    def m_stop_dataset_job(self) -> dict:
+        from ..sim import datasets
+        j = datasets.job()
+        if j is None or not j.running:
+            return {"status": "idle"}
+        j.stop()
+        return j.status()
+
+    def m_list_datasets(self) -> dict:
+        from ..sim import datasets
+        return {"folder": str(datasets.root()), "datasets": datasets.list_datasets()}
+
+    def m_get_dataset(self, name: str, first: int = 0, count: int = 50) -> dict:
+        from ..sim import datasets
+        _, eps = datasets.load(name)
+        first, count = max(0, int(first)), max(1, min(int(count), 500))
+        return {**datasets.summary(name), "episode_list": eps[first:first + count]}
+
+    def m_get_episode(self, name: str, episode: int, camera: str = "top", frames: int = 4) -> dict:
+        """One episode's metadata and a strip of evenly spaced frames from one camera (PNG)."""
+        import io
+
+        from PIL import Image
+
+        from ..sim import datasets
+        ep = datasets.episode(name, int(episode))
+        imgs = datasets.episode_frames(name, int(episode), camera)
+        k = max(1, min(int(frames), 12))
+        idx = [round(i * (len(imgs) - 1) / max(k - 1, 1)) for i in range(k)]
+        strip = np.concatenate([imgs[i] for i in idx], axis=1)
+        buf = io.BytesIO()
+        Image.fromarray(strip).save(buf, "PNG")
+        return {**{k_: v for k_, v in ep.items() if k_ not in ("state", "action")},
+                "frames_shown": idx, "camera": camera,
+                "grip_command_frames": _runs(ep["action"][:, 6] > 0.5),
+                "png_base64": base64.b64encode(buf.getvalue()).decode("ascii")}
+
+    def m_delete_episode(self, name: str, episode: int) -> dict:
+        from ..sim import datasets
+        j = datasets.job()
+        if j is not None and j.running and j.kwargs.get("name") == name:
+            raise ApiError(f"'{name}' is being generated — stop that first")
+        return datasets.delete_episode(name, int(episode))
+
+    # ---- training models (Phase 6c) -------------------------------------------------
+    def m_train_model(self, dataset: str, name: str, kind: str = "pickpoint", steps: int | None = None,
+                      batch: int = 32, pretrained: bool = True, wait: bool = False) -> dict:
+        """Train a model on a recorded dataset in the training environment (background job)."""
+        from ..sim import models
+        j = models.start_training(dataset, name, kind, steps, batch, pretrained=pretrained)
+        if wait:
+            j.wait()
+        return j.status()
+
+    def m_evaluate_model(self, name: str, scenes: int = 20, first_seed: int = 100000, wait: bool = False) -> dict:
+        """Run a model in random scenes it has never seen (background job)."""
+        from ..sim import models
+        j = models.start_evaluation(name, scenes, first_seed)
+        if wait:
+            j.wait()
+        return j.status()
+
+    def m_model_job(self, stop: bool = False) -> dict:
+        from ..sim import models
+        j = models.job()
+        if j is None:
+            return {"status": "idle"}
+        if stop and j.running:
+            j.stop()
+        st = j.status()
+        if j.kind == "train":
+            st["loss_history"] = [[s, round(l, 4)] for s, l, _ in j.history[-60:]]
+        return st
+
+    def m_list_models(self) -> dict:
+        from ..sim import models
+        ok, why = models.available()
+        return {"training_ready": ok, **({"setup": why} if not ok else {}), "folder": str(models.root()),
+                "models": [{k: v for k, v in m.items() if k not in ("path",)} for m in models.list_models()]}
+
+    def m_get_model(self, name: str) -> dict:
+        from ..sim import models
+        return {**models.model_info(name), "scenes": models.evaluation_detail(name)}
+
+    def m_delete_model(self, name: str) -> dict:
+        from ..sim import models
+        models.delete_model(name)
+        return {"deleted": name}

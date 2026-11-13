@@ -75,6 +75,14 @@ places, and chooses. The card is planned like any pick & place. The **Claude** p
 needs `ANTHROPIC_API_KEY` set (or `ant auth login`) on the PC running the app; the **offline**
 planner reads colours, kinds, names and left / right / nearest / biggest with no network.
 
+Training data (Train mode): choose a scene template (pick & place, pick by colour), the parts
+(cans, bottles, boxes or mixed) and how many episodes, then **Record**. The robot does that many
+random scenes. The planner is the teacher, and **contact** grasping (friction and a vacuum seal
+model, no weld) decides whether each grip held. The table and wrist cameras, joints and gripper
+are saved as a **LeRobot** dataset in `%APPDATA%/CellSim/datasets`. Recording runs in the
+background in several processes. **Preview scene** shows one random scene in 3D (▶ to watch it;
+Ctrl+Z brings your cell back). The Datasets tab plays any episode from either camera.
+
 ## Connect Claude (MCP)
 
 Claude Code:
@@ -99,7 +107,9 @@ undoable. Otherwise the tools run the same engine headless (set
 `edit_step`, `export_urscript` and more, plus parts: `add_part`, `import_part` (by file
 path), `set_grasp_point`, plus grippers: `mount_gripper`, `get_gripper`, `import_gripper`
 plus palletizing: `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet`, plus AI pick:
-`add_camera`, `set_wrist_camera`, `get_camera_image` (with numbered marks), `ai_pick` (53 tools).
+`add_camera`, `set_wrist_camera`, `get_camera_image` (with numbered marks), `ai_pick`, plus training
+data: `list_scene_templates`, `load_random_scene`, `generate_dataset`, `dataset_job`, `list_datasets`,
+`get_dataset`, `look_at_episode`, `delete_episode` (61 tools).
 
 ## Layout
 
@@ -119,6 +129,8 @@ cellsim/
             order, stability checks)
             cameras.py (cameras, aiming, wrist camera) · vision.py (RGB / depth / segmentation,
             set-of-marks) · ai_pick.py (Claude VLM + offline planners, free spots)
+            scenes.py (random training scenes from a template + seed) · datasets.py
+            (expert episodes, LeRobot writer / reader, background job)
   session.py   Cell + commands + engine, shared by app and headless
   api/      dispatch.py (one method table) · server.py (localhost WebSocket)
             backends.py (app vs headless)
@@ -130,6 +142,7 @@ cellsim/
             gripper_dialog.py (custom gripper wizard: click the TCP)
             pallet_dialog.py (palletizing wizard + drag-and-drop layer editor)
             ai_pick_dialog.py (say what to pick; see what the AI saw and chose)
+            data_panel.py (Train mode: record datasets, browse and play episodes)
   export/   web_bundle.py (.mjb + init.json for the browser)
   app.py    desktop entry point
 mcp_server.py   MCP tools for Claude (mm / deg / kg)

@@ -10,3 +10,7 @@ assets/third_party/menagerie/*
 web/spike/cell.mjb
 web/spike/init.json
 *.cell.bak
+
+# Local launcher (scripts/make_launcher.py builds it for this PC)
+CellSim.exe
+.venv-train/
