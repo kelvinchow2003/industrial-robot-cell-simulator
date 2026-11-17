@@ -7,7 +7,8 @@ reads random frames quickly without holding the whole dataset in RAM:
 
 * :class:`PickPointSamples` — table-camera frames from the start of each episode up to the
   moment the gripper closes (the part hasn't moved yet), with where the instructed part is
-  (``labels.top.pick``, fractions of the image).
+  (``labels.top.pick``, fractions of the image). Depalletizing episodes give one sample per
+  pick that worked: the frame of the look and where the cup went (``labels.top.looks``).
 * :class:`PolicySamples` — every frame: the cameras, the state, and the next ``chunk`` actions.
 
 No PyTorch here (plain numpy), so it can be tested anywhere.
@@ -113,6 +114,16 @@ class PickPointSamples:
         for e in eps:
             n = e["length"]
             lab = (e.get("labels") or {}).get("top")
+            if lab and "looks" in lab:               # depalletizing: one sample per pick that worked
+                if only is None or e["episode_index"] in only:
+                    for lk in lab["looks"]:
+                        if lk.get("outcome") == "success" and lk.get("uv") and lk["frame"] < n:
+                            fr.append(start + lk["frame"])
+                            task.append(e["tasks"][0])
+                            uv.append(lk["uv"])
+                            epi.append(e["episode_index"])
+                start += n
+                continue
             ok = lab and lab.get("pick_visible") and (only is None or e["episode_index"] in only)
             if ok and successes_only and not e.get("success", True):
                 ok = False

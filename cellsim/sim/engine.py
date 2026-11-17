@@ -114,7 +114,17 @@ class Engine:
                          parts.material(obj.params, obj.kind)["friction"], mass * (sx * sx + sy * sy) / 12))
         self._riders = rows
         self._rider_bids = np.array([r[1] for r in rows], int)
+        # for sink conveyors: each rider's position address and geoms (to take it out of the cell)
+        self._rider_qadr = [int(m.jnt_qposadr[m.body_jntadr[r[1]]]) for r in rows]
+        self._rider_geoms = [np.flatnonzero(m.geom_bodyid == r[1]) for r in rows]
+        self._rider_look = [(m.geom_contype[g].copy(), m.geom_conaffinity[g].copy(), m.geom_rgba[g, 3].copy())
+                            for g in self._rider_geoms]
         self._rider_size = [tuple(float(v) for v in (self.part_obj(r[0]).params["size"][:2])) for r in rows]
+        sz = np.array([[float(v) for v in self.part_obj(r[0]).params["size"][:3]] for r in rows]).reshape(-1, 3)
+        # box corners in each part's frame (bottom-centre origin), for where it touches what it rests on
+        self._rider_corners = np.stack([sz * [sx / 2, sy / 2, 0.0] + sz * [0, 0, z]
+                                        for sx in (-1, 1) for sy in (-1, 1) for z in (0.0, 1.0)], 1)   # (N, 8, 3)
+        self._rider_mid = sz * [0.0, 0.0, 0.5]
 
     def _park(self, cid: str, k: int, hide: bool) -> None:
         f, m = self._feed[cid], self.model
@@ -166,8 +176,13 @@ class Engine:
                     self._spawn(cid, belt)
         if not len(self._rider_bids):
             return
+        for i, park in self._sunk.items():               # taken away by a sink conveyor: hold them out of sight
+            qa, dof = self._rider_qadr[i], self._riders[i][2]
+            d.qpos[qa:qa + 3] = park
+            d.qpos[qa + 3:qa + 7] = [1.0, 0, 0, 0]
+            d.qvel[dof:dof + 6] = 0.0
         held = self._held_bodies()
-        pos = d.xpos[self._rider_bids]
+        pos = self._rider_points()
         d.xfrc_applied[self._rider_bids] = 0.0
         for belt in self._belts_cache:
             if belt[6] == 0:
@@ -188,7 +203,10 @@ class Engine:
                 ah = (c * self._rider_size[i][0] + s_ * self._rider_size[i][1]) / 2      # half length along the belt
                 room = limit - (loc[i, 0] + ah) - (0.0 if first else conveyor.ACCUM)
                 limit, first = loc[i, 0] - ah, False
-                if b in held or not on[i]:
+                if b in held or not on[i] or i in self._sunk:
+                    continue
+                if belt[0].params.get("sink") and room <= 0.01:       # reached the end: taken away
+                    self._sink(i, belt)
                     continue
                 vel = d.qvel[dof:dof + 3]
                 run = float(np.clip(room / 0.12, 0.0, 1.0)) * v                    # ease into the queue
@@ -208,13 +226,35 @@ class Engine:
                 tz = float(np.clip(izz * (-err / 0.4 - wz) / 0.05, -fmax * 0.05, fmax * 0.05))
                 d.xfrc_applied[b, 3:6] = R[:, 2] * tz
 
+    def _rider_points(self) -> np.ndarray:
+        """For every free part: its middle (x, y) at the height of its lowest corner — the point
+        that says what it rests on, upright or lying on a side."""
+        d, b = self.data, self._rider_bids
+        R = d.xmat[b].reshape(-1, 3, 3)
+        mid = d.xpos[b] + np.einsum("nij,nj->ni", R, self._rider_mid)
+        low = (d.xpos[b][:, None, :] + np.einsum("nij,nkj->nki", R, self._rider_corners))[:, :, 2].min(1)
+        return np.column_stack([mid[:, :2], low])
+
+    def _sink(self, i: int, belt) -> None:
+        """A sink conveyor takes rider ``i`` away: parked under the floor, no contacts, hidden."""
+        m, g = self.model, self._rider_geoms[i]
+        m.geom_contype[g] = 0
+        m.geom_conaffinity[g] = 0
+        m.geom_rgba[g, 3] = 0.0
+        self._sunk[i] = np.array([belt[1][0], belt[1][1], conveyor.PARK_Z - 0.3 - 0.01 * len(self._sunk)])
+        self.data.xfrc_applied[self._riders[i][1]] = 0.0
+
+    def taken_away(self) -> list[str]:
+        """Parts a sink conveyor has taken out of the cell so far."""
+        return [self._riders[i][0] for i in getattr(self, "_sunk", {})]
+
     def _entry_clear(self, belt) -> bool:
         conv = belt[0]
         along = conveyor.dims_on_belt(conveyor.feed(conv))[0]
         if not len(self._rider_bids):
             return True
         _, o, R, L, W, H, _ = belt
-        loc = (self.data.xpos[self._rider_bids] - o) @ R
+        loc = (self._rider_points() - o) @ R
         # the last part's centre must be a part length + the gap past where the next one appears
         x_in = conveyor.entry_local(conv)[0]
         busy = (loc[:, 0] < x_in + along + conveyor.FEED_GAP) & (loc[:, 0] > -L / 2 - 0.3) & \
@@ -244,7 +284,7 @@ class Engine:
         belt = self._belt(cid)
         if conv is None or belt is None or not len(self._rider_bids):
             return None
-        on, loc = self._on_belt(belt, self.data.xpos[self._rider_bids])
+        on, loc = self._on_belt(belt, self._rider_points())
         px = conveyor.pick_local(conv)[0][0]
         for i in np.flatnonzero(on):
             oid, b, dof, *_ = self._riders[i]
@@ -283,6 +323,11 @@ class Engine:
             if len(qa):
                 self.data.qpos[qa[:, None] + np.arange(3)] = f["park"]
         self._belts_cache = self._belts()
+        for i in getattr(self, "_sunk", {}):             # parts a sink conveyor took away come back
+            g = self._rider_geoms[i]
+            m = self.model
+            m.geom_contype[g], m.geom_conaffinity[g], m.geom_rgba[g, 3] = self._rider_look[i]
+        self._sunk: dict[int, np.ndarray] = {}           # rider index -> where it is parked
         for rid in self._grip:
             self.open_gripper(rid, snap=True)
         self.reset_robots()

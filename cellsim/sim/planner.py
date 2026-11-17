@@ -570,6 +570,8 @@ class _Planner:
                 self.palletize(step, sp)
             elif step["type"] == "ai_pick":
                 self.ai_pick(step, sp)
+            elif step["type"] == "depalletize":
+                self.depalletize(step, sp)
             else:
                 self.waypoint(step, sp)
             sp.t1 = self.now
@@ -610,6 +612,17 @@ class _Planner:
             self.holding = self.carry = None
             plan.events.append((self.now, "release", step["id"], None))
             self.dwell(GRIP_DWELL)
+
+    def depalletize(self, step: dict, sp: StepPlan) -> None:
+        """A Depalletize card can't be planned ahead (it looks before every pick); here it is only
+        checked: pallet, boxes, outfeed, a vacuum gripper, and a camera for a model."""
+        from . import depal
+        why = depal.check(self.cell, self.rid, step)
+        if why:
+            sp.level, sp.reason = BAD, why
+            return
+        if len(self.prog.get("steps", [])) > 1:
+            sp.level, sp.reason = WARN, "A Depalletize card runs on its own: the robot's other steps are skipped"
 
     def ai_pick(self, step: dict, sp: StepPlan) -> None:
         """An AI pick card: the AI's decision (which part, where to) as a full pick & place —

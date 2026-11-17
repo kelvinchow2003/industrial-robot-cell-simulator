@@ -111,12 +111,16 @@ def test_ai_pick_can_use_a_trained_model(monkeypatch):
             assert rgb.shape[2] == 3 and text == t["instruction"]
             return u, v
     monkeypatch.setattr(models, "predictor", lambda name: FakeModel())
+    monkeypatch.setattr(models, "model_info", lambda name: {"name": name, "kind": "pickpoint"})
     d = ai_pick.ask(s.engine, t["instruction"], t["camera"], "model:cans-pp", t["robot"])
     assert d["part"] == t["part"] and d["target"] == t["target"]
-    assert d["planner"] == "model" and d["model"] == "cans-pp" and "pointed at" in d["reason"]
+    assert d["planner"] == "model" and d["model"] == "cans-pp" and d["reason"].startswith("Pointed at")
     monkeypatch.setattr(models, "predictor", lambda name: type("M", (), {"point": lambda self, r, x: (0.01, 0.01)})())
     with pytest.raises(ai_pick.AIError, match="pointed at nothing"):
         ai_pick.ask(s.engine, t["instruction"], t["camera"], "model:cans-pp", t["robot"])
+    monkeypatch.setattr(models, "model_info", lambda name: {"name": name, "kind": "act"})
+    with pytest.raises(ai_pick.AIError, match="drives the arm itself"):
+        ai_pick.ask(s.engine, t["instruction"], t["camera"], "model:cans-act", t["robot"])
     with pytest.raises(ai_pick.AIError, match="model:<name>"):
         ai_pick.ask(s.engine, t["instruction"], t["camera"], "telepathy", t["robot"])
 
@@ -132,6 +136,26 @@ def test_models_api_without_models():
 
 # --------------------------------------------------------------------------- the real worker (needs .venv-train)
 needs_torch = pytest.mark.skipif(not models.available()[0], reason="training environment not installed")
+
+
+@needs_torch
+def test_the_pick_point_peak_works_at_the_image_edges():
+    """A peak in a corner or on an edge: the 3×3 refinement window is clipped (it once crashed there)."""
+    import subprocess
+    code = ("import torch, json\n"
+            "from cellsim.train.models import PickPointNet\n"
+            "out = []\n"
+            "for y, x in [(0, 0), (14, 19), (0, 19), (14, 0), (7, 9)]:\n"
+            "    l = torch.full((1, 15, 20), -10.0); l[0, y, x] = 10.0\n"
+            "    out.append(PickPointNet.peak(l)[0].tolist())\n"
+            "print(json.dumps(out))\n")
+    r = subprocess.run([models.available()[1], "-c", code], cwd=models.ROOT, env=models._env(),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    uv = np.array(json.loads(r.stdout.strip().splitlines()[-1]))
+    want = np.array([[0.5 / 20, 0.5 / 15], [19.5 / 20, 14.5 / 15], [19.5 / 20, 0.5 / 15],
+                     [0.5 / 20, 14.5 / 15], [9.5 / 20, 7.5 / 15]])
+    assert np.allclose(uv, want, atol=1e-3)
 
 
 @needs_torch

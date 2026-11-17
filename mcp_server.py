@@ -592,6 +592,44 @@ def ai_pick(instruction: str, robot: str | None = None, camera: str | None = Non
     return _call("ai_pick", **args)
 
 
+@server.tool()
+def depalletize(robot: str | None = None, pallet: str | None = None, outfeed: str | None = None,
+                mode: str | None = None, planner: str | None = None, step: str | None = None) -> dict:
+    """Add a Depalletize card (ONE card clears the whole pallet): the robot picks the boxes on `pallet`
+    with a vacuum gripper and puts them on `outfeed` (a conveyor; the 'conveyor_out' library item
+    takes boxes away). It LOOKS BEFORE EVERY PICK, so when the stack gets knocked over it carries on
+    with the boxes wherever they lie. mode: 'continue' (default: fallen boxes go to the outfeed too)
+    or 'restack' (boxes lying flat go back into free places on the stack first, then it clears it).
+    planner: 'teacher' (default: knows where every box is) or 'model:<name>' (a pick-point model
+    trained in Train mode on a 'depalletize' dataset, looking through the cell's overhead camera).
+    step=<id> changes an existing card. Then run_program (or the app's Run mode) plays it and
+    knock_stack shoves the stack while it runs. load_random_scene(template='depalletize') builds a
+    ready cell with this card."""
+    args: dict = {}
+    for k, v in (("robot", robot), ("pallet", pallet), ("outfeed", outfeed), ("mode", mode),
+                 ("planner", planner), ("step", step)):
+        if v is not None:
+            args[k] = v
+    return _call("depalletize", **args)
+
+
+@server.tool()
+def knock_stack(speed_mps: float | None = None, direction_deg: float | None = None,
+                from_layer: int | None = None) -> dict:
+    """Knock the depalletizing stack over (a forklift bump): every box from layer `from_layer` up
+    (0 = bottom) is shoved at `speed_mps` (default 1.3) towards `direction_deg` (cell frame; default
+    sideways to the robot). While a Depalletize card is running in the app, the robot sees the mess
+    at its next look and recovers; between runs it just knocks the stack in the 3D view."""
+    return _call("knock_stack", speed_mps=speed_mps, direction_deg=direction_deg, from_layer=from_layer)
+
+
+@server.tool()
+def depal_status() -> dict:
+    """How a running Depalletize card is doing: what it's doing now, boxes cleared / restacked,
+    pick outcomes (success, missed, dropped, misplaced, unreachable) and knocks so far."""
+    return _call("depal_status")
+
+
 # ---------------------------------------------------------------- programming (Phase 2)
 _MOTION = {"free": "joint", "joint": "joint", "straight": "linear", "linear": "linear"}
 
@@ -819,6 +857,9 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
                       grasp_noise_mm: float = 0) -> dict:
     """Replace the cell with one random training scene (undoable): a UR10e with a contact-mode gripper,
     parts on a table, a second table, a table camera, a wrist camera and the teacher's pick & place.
+    template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
+    pallet, an outfeed conveyor, an overhead camera and a Depalletize card (mode and a knock-over
+    chosen by the seed when recording datasets).
     The same template + seed always gives the same scene. run_program plays it; render_view or
     get_camera_image shows it."""
     return _call("execute", command="random_scene",

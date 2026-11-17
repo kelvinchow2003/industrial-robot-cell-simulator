@@ -667,10 +667,12 @@ class UpdateStep(_ProgramCommand):
         # always apply onto the original step so a merged drag is one clean edit
         orig = next(s for s in self._before[rid]["steps"] if s["id"] == self.step)
         st = copy.deepcopy(orig)
-        if st["type"] in ("palletize", "ai_pick"):
+        if st["type"] in ("palletize", "ai_pick", "depalletize"):
             if any(v is not None for v in (self.pos, self.rpy, self.world_pos, self.ref, self.motion, self.seconds)):
                 raise CommandError("A Palletize card has no waypoint to move — change its pattern with palletize(step=…)"
                                    if st["type"] == "palletize" else
+                                   "A Depalletize card has no waypoint to move — change it with depalletize(step=…)"
+                                   if st["type"] == "depalletize" else
                                    "An AI pick card has no waypoint to move — ask it again, or change the instruction")
             if self.speed is not None:
                 if not 0.05 <= float(self.speed) <= 1.0:
@@ -1086,6 +1088,68 @@ class AddAiPick(_ProgramCommand):
 
     def label(self) -> str:
         return "AI pick"
+
+
+@register
+@dataclass
+class AddDepalletize(_ProgramCommand):
+    name: ClassVar[str] = "depalletize"
+    summary: ClassVar[str] = ("Add (or with `step`, change) a Depalletize card: the robot clears the boxes on `pallet` "
+                              "onto `outfeed` (a conveyor), looking before every pick — so it carries on when the stack "
+                              "gets knocked over. `mode`: continue (fallen boxes go to the outfeed too) or restack "
+                              "(fallen boxes go back on the stack first). `planner`: teacher (sees where every box is) or "
+                              "model:<name> (a trained pick-point model looking through the cell's camera).")
+    robot: str | None = None
+    pallet: str | None = None
+    outfeed: str | None = None
+    mode: str | None = None
+    planner: str | None = None
+    step: str | None = None
+    index: int | None = None
+    _before: dict | None = None
+    _sid: str | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import conveyor
+        from . import program as P
+        from .depal import MODES
+        if self.mode is not None and self.mode not in MODES:
+            raise CommandError(f"mode must be one of {', '.join(MODES)}")
+        if self.planner is not None and self.planner != "teacher" and not str(self.planner).startswith("model:"):
+            raise CommandError("planner must be teacher or model:<name>")
+        if self.pallet is not None and (self.pallet not in cell.objects or cell.objects[self.pallet].kind != "pallet"):
+            raise CommandError(f"'{self.pallet}' isn't a pallet in this cell")
+        if self.outfeed is not None and not conveyor.is_conveyor(cell.objects.get(self.outfeed)):
+            raise CommandError(f"'{self.outfeed}' isn't a conveyor in this cell")
+        self._snap(cell)
+        fields = {k: v for k, v in (("pallet", self.pallet), ("outfeed", self.outfeed), ("mode", self.mode),
+                                    ("planner", self.planner)) if v is not None}
+        if self.step is not None:
+            try:
+                _, _, st = P.find_step(cell, self.step)
+            except KeyError as e:
+                raise CommandError(str(e.args[0])) from None
+            if st["type"] != "depalletize":
+                raise CommandError(f"Step {self.step} is a {st['type']} step, not a Depalletize card")
+            st.update(fields)
+            return {"step": st["id"], "summary": P.depal_summary(cell, st)}
+        rob = _robot(cell, self.robot)
+        fields.setdefault("pallet", next((o.id for o in cell.objects.values() if o.kind == "pallet"), None))
+        fields.setdefault("outfeed", next((o.id for o in cell.objects.values() if conveyor.is_conveyor(o)
+                                           and o.params.get("sink")), None)
+                          or next((o.id for o in cell.objects.values() if conveyor.is_conveyor(o)), None))
+        if fields["pallet"] is None:
+            raise CommandError("Add a pallet with boxes on it first")
+        if fields["outfeed"] is None:
+            raise CommandError("Add an outfeed conveyor first (library: Conveyors → Outfeed conveyor)")
+        prog = P.program_of(cell, rob.id, create=True)
+        self._sid = self._sid or P.new_step_id(cell)
+        st = P.make_step("depalletize", self._sid, **fields)
+        i = _insert(prog, st, self.index)
+        return {"step": self._sid, "robot": rob.id, "index": i, "summary": P.depal_summary(cell, st)}
+
+    def label(self) -> str:
+        return "Depalletize"
 
 
 @register

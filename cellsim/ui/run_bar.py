@@ -140,6 +140,12 @@ class RunBar(QFrame):
         self.loop.setToolTip("Start again when the cycle ends")
         self.loop.toggled.connect(lambda v: setattr(self.session, "loop", bool(v)))
         row.addWidget(self.loop)
+        self.knock = QPushButton("💥  Knock over", objectName="ghost")
+        self.knock.setToolTip("Shove the stack (a forklift bump) — the robot sees the mess at its next look and "
+                              "carries on")
+        self.knock.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.knock.clicked.connect(self._knock)
+        row.addWidget(self.knock)
         row.addSpacing(10)
         self.time = QLabel("0.00 s", objectName="hud")
         self.time.setMinimumWidth(130)
@@ -159,6 +165,13 @@ class RunBar(QFrame):
         self.session.reset()
         self.refresh()
 
+    def _knock(self) -> None:
+        try:
+            self.session.knock()
+        except ValueError:
+            pass
+        self.refresh()
+
     def _next(self) -> None:
         self.session.step_to_next()
         self.refresh()
@@ -171,6 +184,32 @@ class RunBar(QFrame):
     def refresh(self) -> None:
         s = self.session
         self.play.setText("⏸  Pause" if s.playing else "▶  Play")
+        card = s.depal_card()
+        self.knock.setVisible(card is not None)
+        if card is not None:                       # a Depalletize card: closed loop, no fixed cycle
+            self.time.setText(f"t {s.run_time:.1f} s")
+            txt = ""
+            if s.live is not None:
+                st = s.live.status()
+                picks = st["picks"]
+                txt = f"🤖 {st['doing']}   ·   📤 {st['cleared']} / {st['boxes']} cleared"
+                if st["restacked"]:
+                    txt += f"   ·   ↺ {st['restacked']} restacked"
+                bad = sum(v for k, v in picks.items() if k != "success")
+                if bad:
+                    txt += f"   ·   ⚠ {bad} failed pick{'s' * (bad != 1)}"
+                if st.get("error"):
+                    txt += f"   ·   ⛔ {st['error']}"
+                elif not st["running"] and st.get("result"):
+                    r = st["result"]
+                    txt += "   ·   ✓ pallet cleared" if r["outcome"] == "success" else f"   ·   ⚠ {r.get('why', '')}"
+            else:
+                from ..sim import depal
+                why = depal.check(s.cell, *card)
+                txt = f"⛔ {why}" if why else "Press ▶ — it looks before every pick"
+            self.stats.setText(txt)
+            self.timeline.update()
+            return
         cyc = s.cycle_time
         self.time.setText(f"{min(s.run_time, s.run_length):5.2f} / {s.run_length:.2f} s" if cyc
                           else f"t {s.engine.time:.2f} s")

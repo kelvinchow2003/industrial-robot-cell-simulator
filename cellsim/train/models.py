@@ -123,7 +123,7 @@ class PickPointNet(nn.Module):
         out = []
         for b in range(B):
             y0, x0 = int(cy[b]), int(cx[b])
-            ys, xs = slice(max(0, y0 - 1), y0 + 2), slice(max(0, x0 - 1), x0 + 2)
+            ys, xs = slice(max(0, y0 - 1), min(h, y0 + 2)), slice(max(0, x0 - 1), min(w, x0 + 2))   # clipped at the edges
             win = p[b, ys, xs]
             yy, xx = torch.meshgrid(torch.arange(ys.start, ys.stop, device=p.device).float(),
                                     torch.arange(xs.start, xs.stop, device=p.device).float(), indexing="ij")

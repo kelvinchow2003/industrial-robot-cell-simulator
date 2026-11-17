@@ -309,9 +309,40 @@ class Dispatcher:
         if not 0 < seconds <= 600:
             raise ApiError("seconds must be in (0, 600]")
         s.start_run()
-        s.engine.step(seconds, control=s.runner)
+        if s.live is not None:                    # a Depalletize card: the closed loop for that long
+            while s.live.t < seconds and not s.live.done:
+                s.live.tick(min(1.0, seconds - s.live.t))
+        else:
+            s.engine.step(seconds, control=s.runner)
         s.playing = False
         return s.report()
+
+    def m_depalletize(self, robot: str | None = None, pallet: str | None = None, outfeed: str | None = None,
+                      mode: str | None = None, planner: str | None = None, step: str | None = None,
+                      index: int | None = None) -> dict:
+        """Add / change the Depalletize card; returns what it will do and whether it can run."""
+        from ..sim import depal
+        from ..sim import program as P
+        args = {k: v for k, v in (("robot", robot), ("pallet", pallet), ("outfeed", outfeed), ("mode", mode),
+                                  ("planner", planner), ("step", step), ("index", index)) if v is not None}
+        res = self.m_execute("depalletize", args)
+        rid, _, st = P.find_step(self.session.cell, res["step"])
+        why = depal.check(self.session.cell, rid, st)
+        return {**res, "ready": why is None, **({"problem": why} if why else {})}
+
+    def m_knock_stack(self, speed_mps: float | None = None, direction_deg: float | None = None,
+                      from_layer: int | None = None) -> dict:
+        """Shove the Depalletize card's stack (while it runs, the loop sees it at its next look)."""
+        import math
+        if speed_mps is not None and not 0.1 <= speed_mps <= 4.0:
+            raise ApiError("speed_mps must be 0.1-4")
+        return self.session.knock(speed_mps, None if direction_deg is None else math.radians(direction_deg),
+                                  from_layer)
+
+    def m_depal_status(self) -> dict:
+        """How the running Depalletize card is doing (None when nothing runs)."""
+        live = self.session.live
+        return live.status() if live is not None else {"running": False}
 
     def m_get_report(self) -> dict:
         return self.session.report()

@@ -1,7 +1,13 @@
 # Industrial Robot Cell Simulator
 
 A MuJoCo-based simulator for building UR robot cells for sales demos. The full
-plan is in [PLAN.md](PLAN.md). **Status: Phase 6a (cameras + AI pick) done; Phase 6b next.**
+plan is in [PLAN.md](PLAN.md). **Status: Phases 6a–6c (cameras, AI pick, contact grasping,
+datasets, training and evaluation) done; the ACT policy doesn't reach its target yet (PLAN §17).
+6e (depalletizing that recovers from a knocked-over stack) is done: its model clears 16 / 20 unseen
+knocked-over scenes, as many as the teacher (PLAN §18).**
+
+Training models needs a second environment with PyTorch + CUDA (about 3 GB):
+`python scripts/setup_training.py` creates `.venv-train`.
 
 ## Setup (Windows, Python 3.14)
 
@@ -82,6 +88,20 @@ model, no weld) decides whether each grip held. The table and wrist cameras, joi
 are saved as a **LeRobot** dataset in `%APPDATA%/CellSim/datasets`. Recording runs in the
 background in several processes. **Preview scene** shows one random scene in 3D (▶ to watch it;
 Ctrl+Z brings your cell back). The Datasets tab plays any episode from either camera.
+The **Train** tab trains a model on a dataset in the background on the GPU: a **pick-point** model
+(points at the part to pick in the camera image) or an **ACT** policy (drives the arm from the
+cameras). It shows a live loss curve and keeps the model so far if you stop. **Evaluate** runs a
+model in random scenes it has never seen and gives the success rate, what went wrong in each scene,
+and videos of the failures. A pick-point model can then be the planner of an **AI pick** card.
+
+Depalletizing: add an **Outfeed conveyor** (takes boxes away) next to a pallet of boxes and a robot
+with a vacuum gripper, then the **Depalletize** block (Program mode). Or in Train mode choose the
+*Depalletize* scene and **Preview scene**: a ready cell. In Run mode ▶ plays it live: the robot
+**looks before every pick**, so press **💥 Knock over** while it runs and it carries on with the
+boxes wherever they fell. On the card, *Fallen boxes* chooses **keep going** (they go to the
+outfeed too) or **restack** (boxes lying flat go back on the stack first). *Decides* is the
+**teacher** (knows where every box is) or a pick-point model trained on a *Depalletize* dataset,
+looking through the overhead camera.
 
 ## Connect Claude (MCP)
 
@@ -109,7 +129,9 @@ path), `set_grasp_point`, plus grippers: `mount_gripper`, `get_gripper`, `import
 plus palletizing: `add_conveyor`, `set_conveyor`, `palletize`, `preview_pallet`, plus AI pick:
 `add_camera`, `set_wrist_camera`, `get_camera_image` (with numbered marks), `ai_pick`, plus training
 data: `list_scene_templates`, `load_random_scene`, `generate_dataset`, `dataset_job`, `list_datasets`,
-`get_dataset`, `look_at_episode`, `delete_episode` (61 tools).
+`get_dataset`, `look_at_episode`, `delete_episode`, plus models: `train_model`, `model_job`,
+`evaluate_model`, `list_models`, `get_model`, `delete_model`, plus depalletizing: `depalletize`,
+`knock_stack`, `depal_status` (70 tools).
 
 ## Layout
 
@@ -131,6 +153,12 @@ cellsim/
             set-of-marks) · ai_pick.py (Claude VLM + offline planners, free spots)
             scenes.py (random training scenes from a template + seed) · datasets.py
             (expert episodes, LeRobot writer / reader, background job)
+            models.py (training / evaluation jobs and loaded models, no PyTorch)
+            rollout.py (a model in closed loop in unseen scenes, judged by physics)
+            depal.py (depalletizing: scene, knocks, teacher, the look-pick-place loop,
+            restacking, the Depalletize card running live)
+  train/    (runs in .venv-train) data.py (samples + frame cache) · models.py
+            (pick-point net, ACT policy) · worker.py (train / evaluate / serve)
   session.py   Cell + commands + engine, shared by app and headless
   api/      dispatch.py (one method table) · server.py (localhost WebSocket)
             backends.py (app vs headless)
@@ -143,6 +171,7 @@ cellsim/
             pallet_dialog.py (palletizing wizard + drag-and-drop layer editor)
             ai_pick_dialog.py (say what to pick; see what the AI saw and chose)
             data_panel.py (Train mode: record datasets, browse and play episodes)
+            train_panel.py (Train mode: train and evaluate models)
   export/   web_bundle.py (.mjb + init.json for the browser)
   app.py    desktop entry point
 mcp_server.py   MCP tools for Claude (mm / deg / kg)

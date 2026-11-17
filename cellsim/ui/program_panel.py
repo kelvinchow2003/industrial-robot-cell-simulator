@@ -23,6 +23,7 @@ BLOCKS = [
     ("wait", "Wait", "pause for a moment"),
     ("palletize", "Palletize", "a whole pallet from a conveyor"),
     ("ai_pick", "AI pick", "say what to pick — a vision AI decides"),
+    ("depalletize", "Depalletize", "clear a pallet — keeps going if it's knocked over"),
 ]
 
 

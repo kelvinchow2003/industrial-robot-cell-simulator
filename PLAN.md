@@ -356,7 +356,7 @@ Changes from rev 2:
 | **3** | **Parts** (≈2 wk) | Carton/bottle/tray/bag generators, CAD import dialog (drag from Explorer), weight → inertia, collision fitting, grasp-point clicking, part library | A STEP part at 2.5 kg reads 2.5 kg in MuJoCo; a 6-layer stack is stable; Claude imports a part by path |
 | **4** | **Grippers** (≈2 wk) | Library (vacuum zoned, jaw, Robotiq 2F-85, bag fork/clamp), drag-onto-flange mounting, custom gripper wizard, assisted/physical grasp | Pick & place works with every gripper; Claude mounts and configures one |
 | **5** | **Palletizing + conveyors** (≈3 wk) | Conveyor, spawner, photo-eye; wizard + drag-and-drop layer editor; cartons/bags/packs; multi-pick; diagnostics | A 5-layer EUR interlock pallet built in < 10 min by hand **and** from one prompt to Claude; runs at ≥1× real time |
-| **6** | **AI picking: build + train a model in the app** (≈6–8 wk, §4.9) — 6a cameras + VLM planner + AI pick card (demo first) · 6b contact grasping + scene randomiser + expert demos + LeRobot datasets · 6c Train mode: grasp network, ACT / SmolVLA training on the RTX 2060, evaluation · 6d (later) cloud VLA fine-tune export / import + optional RL | Contact grasp mode, sim cameras, task templates, expert demos, dataset browser, training worker, evaluation, AI pick card, MCP tools | From the app (and from one prompt to Claude): generate 1,000 randomised bin-picking episodes, train a policy on the RTX 2060, and evaluate it at ≥ 80 % success on unseen scenes; the "pick the red can" demo works with the VLM planner |
+| **6** | **AI picking: build + train a model in the app** (≈6–8 wk, §4.9) — 6a cameras + VLM planner + AI pick card (demo first) · 6b contact grasping + scene randomiser + expert demos + LeRobot datasets · 6c Train mode: grasp network, ACT / SmolVLA training on the RTX 2060, evaluation · 6e depalletizing that recovers from a knocked-over stack (§18) · 6d (later) cloud VLA fine-tune export / import + optional RL | Contact grasp mode, sim cameras, task templates, expert demos, dataset browser, training worker, evaluation, AI pick card, MCP tools | From the app (and from one prompt to Claude): generate 1,000 randomised bin-picking episodes, train a policy on the RTX 2060, and evaluate it at ≥ 80 % success on unseen scenes; the "pick the red can" demo works with the VLM planner |
 | **7** | **Rail, multi-robot, machine tending** (≈3 wk) | Lift/track (generic + presets), RailMove, robot models batch 2 (UR5e/UR3e), signals, shared zones, scheduler + Gantt, CNC prop, templates | A UR20 on a lift builds an 8-layer pallet; two robots share an infeed with no collisions; Claude builds both cells |
 | **8** | **Browser viewer + gallery** (≈2 wk) | HTML replay export, gallery site, one-click Publish, `export_web`/`publish_gallery` tools | A recorded two-robot run plays smoothly on a phone; publishing gives a link in one click |
 | **9** | **Demo polish** (≈2 wk) | Present mode, camera fly-throughs, MP4/GIF, logo, spec-sheet PDF, onboarding/empty states, model batches 3–4 (UR7e/UR12e/UR16e, UR15/newest) | All usability targets in §2.5 are met by a first-time user |
@@ -645,3 +645,73 @@ without that part the cell still opens and the part shows as a red box.
 - LeRobot **v2.1**, not v3.0: LeRobot's own converter upgrades it. Loading with LeRobot itself hasn't been tried on this PC; the layout follows the v2.1 spec.
 - Dataset files aren't part of the cell undo stack. Deleting an episode asks first and can't be undone.
 - Next, **6c**: train a grasp network / ACT on these datasets in a separate PyTorch worker, evaluate on held-out seeds, and run the model from an AI pick card.
+
+## 17. Phase 6c results (2026-11-16): training environment, models, evaluation
+
+| Target | Result |
+|---|---|
+| **Training environment** | A separate `.venv-train` (Python + PyTorch 2.11 + CUDA 12.8, set up by `scripts/setup_training.py`) runs every training, evaluation and inference job as a **worker process** (`cellsim/train/worker.py`) that talks JSON lines. The app stays on Python 3.14 without PyTorch. One GPU job at a time; the app and Claude watch the same job. |
+| **Pick-point model** (grasp network tier) | `PickPointNet`: ResNet-18 to stride 16, the instruction as a bag of words that modulates the features (FiLM), a heat map over the image; the answer is the peak, refined to sub-cell accuracy. Trained on the table-camera frames before the grasp, with shift + colour jitter. **`colour-cans-pickpoint`**: 270 training episodes, 12 min on the RTX 2060 (0.65 GB), validation error 2.8 px median, 93 % within 8 px. |
+| **Closed-loop evaluation** | `sim/rollout.py` runs a model in **unseen** random scenes (seeds from 100000) with contact grasping and judges it like a recorded episode (success / missed / dropped / misplaced / wrong part / timeout). **Pick-point model: 98 % (49 / 50)** "pick the {colour} can" scenes, 2.6 s per scene; the one failure picked the wrong can. Failure videos are kept. |
+| **AI pick card with a model** | The AI pick planner `model:<name>` keeps a trained pick-point model loaded in a serve worker: it points at the part, the words still say where it goes. Choosing an ACT model there is refused with a plain reason (it drives the arm itself). |
+| **Visuomotor policy (ACT)** | `ActPolicy`: ResNet-18 features from the table and wrist cameras, joints + gripper and the instruction through a transformer; one query per future frame predicts 20 actions; temporal ensembling and a speed limit in the rollout. **`colour-cans-act`** (301 episodes, 6 954 steps, 104 min): **0 / 20** unseen scenes, every one a timeout. Validation loss stalled at 0.17 from step 4 000 while training loss kept falling. The trace shows why: it mostly copies the current joints (the shoulder never goes down to the can). **`colour-cans-act2`**: all 1 001 episodes, joint noise 0.05 rad and the joints hidden in 30 % of samples so it has to use the cameras; stopped at step 15 397 (118 min) once validation loss had sat at about 0.25–0.29 since step 4 000 (training loss 0.08). **Also 0 / 20**, all timeouts: hiding the joints didn't make it act on the cameras. |
+| **Train mode (UI)** | Train tab (dataset, model kind, steps, live loss curve, GPU, stop keeps the model so far) and Evaluate tab (scenes, success rate, outcome counts, per-scene detail, failure videos). |
+| **Claude (MCP)** | +6 tools: `train_model`, `model_job`, `evaluate_model`, `list_models`, `get_model`, `delete_model`. |
+| **Datasets** | `colour-cans` grew to **1 001** pick-by-colour episodes (all successes) for the policy. A model card now records the template and parts its episodes really are: a dataset's metadata kept the first recording's template, which would have evaluated a model on the wrong task. |
+
+**Not yet / known limits:**
+- **The ≥ 80 % policy target isn't met.** The pick-point route meets it (98 %); an end-to-end ACT policy doesn't yet. v2 (above) didn't help either. Next options: more varied data (grasp noise, recovery demos), delta actions, a CVAE, or Diffusion Policy.
+- SmolVLA and cloud VLA fine-tuning are 6d.
+- Bin piles are still not a template for pick-and-place. Depalletizing (§18) covers knocked-over stacks.
+
+## 18. Phase 6e (added 2026-11-16): depalletizing that recovers when the stack is knocked over
+
+**Goal:** the robot clears a box stack onto an outfeed conveyor, and when the stack gets knocked over partway, it carries on. Either it sends the fallen boxes on (**keep going**), or it puts the ones lying flat back on the stack first (**restack**). The choice is a setting on the card.
+
+**Design (agreed):** not one end-to-end policy (ACT can't yet do a single pick, §17). Instead:
+1. **Closed loop:** before every pick the robot **looks** at the cell as it is now, chooses one box and a spot on whichever face points up, plans that one pick from the live state, does it, and looks again. A stack that fell is just a messier scene at the next look, so recovery needs nothing special.
+2. **The learned part is perception:** a pick-point model (the same network as §17) points at the next box in the overhead camera image; **depth** gives the 3-D spot and a plane fit gives the face's normal. The planner moves, and contact grasping (vacuum seal model) decides if the cup holds.
+3. **The teacher** knows where every box is. It takes the highest box whose up face is free, tries the face centre, then off-centre spots, and only picks what it can also lift and put down. A box that failed twice is left alone until it moves.
+
+| Piece | What it is |
+|---|---|
+| **Scene** (`sim/depal.py`, template `depalletize`) | A UR20 on a low pedestal with a vacuum cup (contact mode), a EUR pallet 2–3 layers high (column or interlock), **one box size per scene** (320–450 × 240–320 × 160–260 mm, 3–10 kg, varied per seed), an outfeed conveyor, an overhead camera, random lighting, and a **knock**: none, a bump (top layer) or a topple (upper layers onto the pallet and the floor). It happens before the first pick or partway through, sideways to the robot (shoved away from the arm, a box is out of reach for good). |
+| **Outfeed** | New library item **Outfeed conveyor** (`sink`): boxes that reach its end are taken out of the cell. Conveyors now carry parts lying on a side too: what rests on a belt is judged by a part's lowest corner. |
+| **Depalletize card** | One program card: pallet, outfeed, mode (keep going / restack fallen boxes), who decides (teacher or `model:<name>`). It is checked when planned (boxes of one size, a vacuum gripper, a camera for a model). In **Run** mode it plays live, at wall-clock speed. The Run bar shows what it's doing ("Box 7 to the outfeed"), boxes cleared / restacked and failed picks, and has a **💥 Knock over** button. `random_scene` / Preview builds a ready cell with the card. |
+| **Recording** | `generate_dataset(template="depalletize")` records episodes like any other (LeRobot, the overhead camera at 5 fps). Each pick is a **look** label: the frame, where the cup went in the image, the face normal, and what physics made of it. Picks that worked are training samples for the pick-point model. An episode stops after 10 picks, since clearing the rest of a big stack adds little. |
+| **Evaluation** | `rollout.run_depal`: a trained model clears unseen scenes closed loop (knocks included). Success = every box the arm can reach went to the outfeed (or back on the stack); also reported: pick success rate and boxes cleared. Shown in the Evaluate tab. |
+| **Claude (MCP)** | +3 tools: `depalletize` (add / change the card), `knock_stack` (speed, direction, from which layer), `depal_status`; `run_program` runs the card headless; `load_random_scene(template="depalletize")`. 70 tools. |
+
+**Results: the model (2026-11-17).** **`depal-pickpoint`** was trained on the `depal` dataset: 212 episodes, 156 of them reaching the 10-pick cap with every pick good; the 44 that ended early still give their good picks. That's 4 000 steps at 320 × 240. On held-out frames it points a median 3.4 px from the teacher's spot, with 70 % within 8 px. It was evaluated on 20 unseen scenes (seeds 100000–100019). The seed sets the mode, a mix of keep going and restack, and the knock: none, a bump or a topple.
+
+| | Scenes cleared | Picks that worked | Boxes cleared |
+|---|---|---|---|
+| Model, cup exactly where the network points | 8 / 20 (40 %) | 72 % | 181 / 329 |
+| **Model + face centre** (the default) | **16 / 20 (80 %)** | **93 %** | **275 / 329** |
+| Teacher (knows every box) | 16 / 20 (80 %) | 94 % | 270 / 329 |
+
+- **Why the first row is low.** The network nearly always picks the same box as the teacher. But a spot a few centimetres off puts the 76 mm cup near the box's edge, and heavy boxes (up to 10 kg) slip. The teacher holds the same box 5 cm off-centre, so the failures come from the spot near the edge, not from the offset itself.
+- **The fix (`face_centre`).** The network says *which* box. The segmentation and depth images give that box's visible face: the pixels of the same object on the plane through the network's spot. The cup goes to the middle of that face. A real cell would use an instance-segmentation step for this.
+- **That meets the ≥ 80 % target on unseen scenes,** on a long-horizon task with knocks, as well as the teacher does.
+- **All 4 model failures are restack scenes.**
+  - 3 of them beat the teacher as well: the upper layers topple before the first pick and jam, tilted.
+  - Two ended with "Below the floor": the network pointed at a spot the arm can't reach.
+  - The teacher failed one scene the model cleared.
+
+**Results with the teacher before the model:**
+- A neat 12-box stack is cleared 12 / 12 with no failed picks.
+- A toppled 12-box stack, keep going: 12 / 12 cleared, no failed picks.
+- A toppled 18-box stack, restack: 17 / 18 cleared, 3 boxes put back on the stack; the 18th lies where the teacher had given up on it.
+- Live in the app: a knock mid-run, and it carries on.
+- 9 tests (`tests/test_depal.py`). The model chooser test also checks the face centre.
+- Three bugs found on the way:
+  - The pick-point network's peak refinement crashed when the peak was on the right or bottom edge of the heat map. The colour-cans model never pointed there.
+  - The first outfeed position overlapped the pallet's near corner, so lifted boxes hit it (they looked like slips).
+  - A belt only moved parts standing upright.
+
+**Not yet / known limits:**
+- **A box lying on its side** goes to the outfeed even in restack mode: one cup can't stand it up.
+- **Tilted faces** steeper than 40° aren't picked; boxes leaning on each other can fail to seal.
+- Boxes **out of reach** (shoved far, or tight against the pedestal) are left and reported.
+- With a model, *which* box and *where* come from the camera. *Where a restacked box goes* still comes from the cell's state (a real cell tracks its pattern).
+- The arm itself isn't checked against boxes when planning (contact physics shows any knock).

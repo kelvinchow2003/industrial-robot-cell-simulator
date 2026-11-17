@@ -177,6 +177,9 @@ class ProgramInspector(QFrame):
         if step["type"] == "ai_pick":
             self._build_ai(step)
             return
+        if step["type"] == "depalletize":
+            self._build_depal(step)
+            return
         if step["type"] == "wait":
             sec = NumberField(0, 600, 1, " s")
             sec.editingFinished.connect(lambda: self._commit_step(seconds=sec.value()))
@@ -252,6 +255,48 @@ class ProgramInspector(QFrame):
         row.addWidget(again)
         row.addWidget(edit)
         self.col.addLayout(row)
+        rem = QPushButton("🗑  Delete", objectName="danger")
+        rem.clicked.connect(self._delete_step)
+        self.col.addSpacing(4)
+        self.col.addWidget(rem)
+
+    def _build_depal(self, step: dict) -> None:
+        """A Depalletize card: what it clears, what happens to fallen boxes, who decides each pick."""
+        from ..sim import conveyor
+        from ..sim import models as M
+        cell, sid = self.session.cell, step["id"]
+        lbl = QLabel(objectName="subtle")
+        lbl.setWordWrap(True)
+        self._fields["depal_lbl"] = lbl
+        self.col.addWidget(lbl)
+
+        def combo(key: str, items: list[tuple[str, str]], tip: str) -> QComboBox:
+            c = QComboBox()
+            c.setToolTip(tip)
+            for title, data in items:
+                c.addItem(title, data)
+            c.activated.connect(lambda i: self._run("depalletize", {"step": sid, key: c.itemData(i)}))
+            self._fields["depal_" + key] = c
+            return c
+        mode = combo("mode", [("Keep going (fallen boxes to the outfeed)", "continue"),
+                              ("Restack fallen boxes first", "restack")],
+                     "When the stack gets knocked over: send every box on, or put fallen boxes back on the stack")
+        plans = [("Teacher (sees where every box is)", "teacher")]
+        plans += [(f"Model · {m['name']}" + (f" ({round(m['evaluation']['success_rate'] * 100)} %)"
+                                             if m.get("evaluation") else ""), f"model:{m['name']}")
+                  for m in M.list_models() if m.get("kind") == "pickpoint"]
+        planner = combo("planner", plans, "Who chooses the next box: the teacher, or a model trained in Train mode "
+                                          "looking through the camera")
+        pal = combo("pallet", [(o.name, o.id) for o in cell.objects.values() if o.kind == "pallet"], "The pallet to clear")
+        out = combo("outfeed", [(o.name, o.id) for o in cell.objects.values() if conveyor.is_conveyor(o)],
+                    "Where the boxes go")
+        self._row(("Fallen boxes", mode))
+        self._row(("Decides", planner))
+        self._row(("Pallet", pal), ("Outfeed", out))
+        hint = QLabel("It looks before every pick, so it carries on when the stack falls over. "
+                      "In Run mode press 💥 Knock over while it runs.", objectName="subtle")
+        hint.setWordWrap(True)
+        self.col.addWidget(hint)
         rem = QPushButton("🗑  Delete", objectName="danger")
         rem.clicked.connect(self._delete_step)
         self.col.addSpacing(4)
@@ -343,6 +388,17 @@ class ProgramInspector(QFrame):
                                     f"</b><br><span style='color:#6b7785'>{who}: {d.get('reason', '')}</span>")
             else:
                 self._set("ai_lbl", f"“{step.get('instruction', '')}”<br>Not decided yet — press <b>Ask again</b>.")
+            return
+        if step["type"] == "depalletize":
+            self._set("depal_lbl", P.depal_summary(cell, step))
+            for key in ("mode", "planner", "pallet", "outfeed"):
+                c = self._fields.get("depal_" + key)
+                if c is not None:
+                    i = c.findData(step.get(key))
+                    if i >= 0:
+                        c.setCurrentIndex(i)
+            if sp is not None and sp.level == "ok":
+                self._set_note("note", "ok", "✓ Ready  ·  runs closed loop: it looks before every pick")
             return
         if step["type"] == "palletize":
             from ..sim import conveyor

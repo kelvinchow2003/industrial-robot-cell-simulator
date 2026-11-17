@@ -119,8 +119,11 @@ def train(a) -> None:
         valid = idx <= samples.last[pick][:, None]
         idx = np.minimum(idx, samples.last[pick][:, None])
         st = torch.from_numpy(S[fr]).to(dev)
-        if augment:
-            st = st + torch.randn_like(st) * torch.tensor([0.01] * 6 + [0.0], device=dev)
+        if augment:                                  # don't let it just copy the arm's joints: noise, and
+            st = st + torch.randn_like(st) * torch.tensor([a.state_noise] * 6 + [0.0], device=dev)
+            if a.state_dropout > 0:                  # sometimes no joints at all (it must look)
+                keep = (torch.rand(st.shape[0], 1, device=dev) >= a.state_dropout).float()
+                st = torch.cat([st[:, :6] * keep + model.s_mean * (1 - keep), st[:, 6:]], 1)
         return ims, st, [samples.task[i] for i in pick], torch.from_numpy(A[idx]).to(dev), \
             torch.from_numpy(valid).to(dev)
 
@@ -187,11 +190,17 @@ def train(a) -> None:
     final = validate()
     models.save(model, out / "model.pt", {"step": step})
     (out / "last.pt").unlink(missing_ok=True)
-    card = {"name": a.model, "kind": a.kind, "dataset": a.dataset, "template": info.get("cellsim", {}).get("template"),
-            "family": info.get("cellsim", {}).get("family"), "steps": step, "planned_steps": a.steps,
+    # what the episodes really are (a dataset's metadata keeps the first recording's template even
+    # when episodes of another kind were added later)
+    from collections import Counter
+    tmpl = Counter(e.get("template") for e in eps).most_common(1)[0][0] or info.get("cellsim", {}).get("template")
+    fam = Counter(e.get("family") for e in eps if e.get("template") == tmpl).most_common(1)[0][0]         or info.get("cellsim", {}).get("family")
+    card = {"name": a.model, "kind": a.kind, "dataset": a.dataset, "template": tmpl,
+            "family": fam, "steps": step, "planned_steps": a.steps,
             "batch": a.batch, "lr": a.lr, "image_size": list(size), "fps": info["fps"],
             "cameras": ["top"] if a.kind == "pickpoint" else model.cameras,
-            **({"chunk": a.chunk} if a.kind == "act" else {}), "pretrained": model.pretrained,
+            **({"chunk": a.chunk, "state_noise": a.state_noise, "state_dropout": a.state_dropout}
+               if a.kind == "act" else {}), "pretrained": model.pretrained,
             "params": models.count_params(model), "train_episodes": len(train_eps), "val_episodes": len(val_eps),
             "train_minutes": round((time.perf_counter() - t0) / 60, 1), "final_loss": round(float(np.mean(hist[-50:])), 4),
             **final, "created": time.strftime("%Y-%m-%d %H:%M"), **_gpu()}
@@ -278,7 +287,16 @@ def evaluate(a) -> None:
     for k in range(a.scenes):
         seed = a.first_seed + k
         try:
-            if kind == "pickpoint":
+            if kind == "pickpoint" and template == "depalletize":
+                want_video = shown < a.videos
+                o = rollout.run_depal(seed, r.point, tuple(card.get("image_size", (320, 240))),
+                                      video_dir=str(vids) if want_video else None)
+                if o.video and o.success:
+                    Path(o.video).unlink(missing_ok=True)
+                    o.video = None
+                elif o.video:
+                    shown += 1
+            elif kind == "pickpoint":
                 o = rollout.run_pickpoint(template, seed, r.point, family, tuple(card.get("image_size", (320, 240))))
             else:
                 want_video = shown < a.videos
@@ -350,6 +368,8 @@ def main(argv=None) -> int:
     t.add_argument("--log-every", type=int, default=20)
     t.add_argument("--save-every", type=int, default=500)
     t.add_argument("--no-pretrained", action="store_true")
+    t.add_argument("--state-noise", type=float, default=0.01, help="ACT: joint noise during training (rad)")
+    t.add_argument("--state-dropout", type=float, default=0.0, help="ACT: share of samples with the joints hidden")
     e = sub.add_parser("evaluate")
     e.add_argument("--model", required=True)
     e.add_argument("--scenes", type=int, default=20)

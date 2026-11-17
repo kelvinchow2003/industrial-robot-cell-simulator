@@ -332,6 +332,13 @@ def _ask_model(engine, mk: vision.Marks, instruction: str, name: str) -> dict:
     """A trained pick-point model points at the part; the words say where it goes."""
     from . import models
     try:
+        kind = models.model_info(name).get("kind")
+    except ValueError as e:
+        raise AIError(str(e)) from None
+    if kind != "pickpoint":
+        raise AIError(f"'{name}' is a {kind} policy — it drives the arm itself, so it runs in Train → Evaluate, "
+                      "not as an AI pick planner. Use a pick-point model here")
+    try:
         u, v = models.predictor(name).point(mk.frame.rgb, instruction)
     except ValueError as e:
         raise AIError(f"The model '{name}' couldn't answer: {e}") from None
@@ -358,8 +365,14 @@ def _ask_model(engine, mk: vision.Marks, instruction: str, name: str) -> dict:
     _, where = _split(instruction)
     target = _place_for(engine, mk, where, oid, o)
     return {"part_mark": key, "target_mark": target or "",
-            "reason": f"The model “{name}” pointed at the {vision.colour_name(o)} {o.name.lower()} (mark {key})"
-                      + (f"; going onto {engine.cell.objects[mk.places[target]].name}" if target else "")}
+            "reason": f"Pointed at the {_called(o)} (mark {key})"
+                      + (f"; it goes onto {engine.cell.objects[mk.places[target]].name}" if target else "")}
+
+
+def _called(o) -> str:
+    """'yellow can' — the colour word unless the part's name already says it."""
+    name, colour = o.name.lower(), vision.colour_name(o)
+    return name if colour in name else f"{colour} {name}"
 
 
 # --------------------------------------------------------------------------- where on the place

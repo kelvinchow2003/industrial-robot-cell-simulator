@@ -186,8 +186,10 @@ def _start(kind: str, model: str, args: list[str], meta: dict) -> WorkerJob:
 
 def start_training(dataset: str, name: str, kind: str = "pickpoint", steps: int | None = None, batch: int = 32,
                    lr: float | None = None, pretrained: bool = True, chunk: int = 20,
-                   size: tuple[int, int] | None = None) -> WorkerJob:
-    """Train model ``name`` (a new one, or replace it) on dataset ``dataset``."""
+                   size: tuple[int, int] | None = None, state_noise: float | None = None,
+                   state_dropout: float | None = None) -> WorkerJob:
+    """Train model ``name`` (a new one, or replace it) on dataset ``dataset``. ACT only:
+    ``state_noise`` (rad) and ``state_dropout`` (0-1) keep it from just copying the arm's joints."""
     check_name(name)
     D.load(dataset)                                   # it exists
     if kind not in KINDS:
@@ -201,6 +203,12 @@ def start_training(dataset: str, name: str, kind: str = "pickpoint", steps: int 
         args += ["--width", str(int(size[0])), "--height", str(int(size[1]))]
     if not pretrained:
         args.append("--no-pretrained")
+    if state_noise is not None:
+        args += ["--state-noise", str(float(state_noise))]
+    if state_dropout is not None:
+        if not 0 <= float(state_dropout) < 1:
+            raise ValueError("state_dropout must be 0-1")
+        args += ["--state-dropout", str(float(state_dropout))]
     return _start("train", name, args, {"dataset": dataset, "kind": kind, "steps": steps})
 
 

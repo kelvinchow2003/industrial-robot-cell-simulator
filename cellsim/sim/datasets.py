@@ -48,7 +48,7 @@ SETTLE_S = 0.6                       # keep recording this long after the progra
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"]
 STATE_NAMES = [*JOINTS, "gripper"]   # gripper: 0 = open, 1 = closed / vacuum on
 CAMERAS = ("top", "wrist")
-OUTCOMES = ("success", "missed", "dropped", "misplaced")
+OUTCOMES = ("success", "missed", "dropped", "misplaced", "incomplete")
 
 
 def root() -> Path:
@@ -182,6 +182,9 @@ def record(template: str = "pick_place", seed: int = 0, family: str = "mixed", g
 
     from ..session import Session
     from . import snapping
+    if template == "depalletize":                       # a closed-loop episode of its own (sim/depal.py)
+        from . import depal
+        return depal.record(seed, fps, size, cameras, out_dir)
     t_wall = time.perf_counter()
     sc = scenes.build(template, seed, family, grasp_noise_mm)
     task, rid = sc.task, sc.task["robot"]

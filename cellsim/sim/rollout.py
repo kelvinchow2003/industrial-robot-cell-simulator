@@ -96,15 +96,19 @@ def run_pickpoint(template: str, seed: int, point_fn: Callable[[np.ndarray, str]
     u, v = point_fn(fr.rgb, task["instruction"])
     px, py = float(np.clip(u, 0, 1) * (w - 1)), float(np.clip(v, 0, 1) * (h - 1))
     out.extra["point_uv"] = [round(float(u), 4), round(float(v), 4)]
-    # the part under that pixel (segmentation), else the part nearest the deprojected point
+    # the part under that pixel (segmentation), else the visible part nearest it in the picture
+    # (within 4 % of the image width — a point just past a can's rim lands on the table behind it)
     idx = int(fr.objects[int(round(py)), int(round(px))])
     chose = fr.ids[idx] if idx >= 0 and fr.ids[idx] in task["parts"] else None
     if chose is None:
-        world = fr.deproject(px, py)
-        d = {p: float(np.linalg.norm(np.array(s.engine.object_world_pose(p)[0][:2]) - world[:2]))
-             for p in task["parts"]}
-        best = min(d, key=d.get)
-        chose = best if d[best] < 0.06 else None
+        best = None
+        for p in task["parts"]:
+            pix = fr.pixels_of(p)
+            if len(pix):
+                d = float(np.min(np.hypot(pix[:, 0] - px, pix[:, 1] - py)))
+                if d < 0.04 * w and (best is None or d < best[0]):
+                    best = (d, p)
+        chose = best[1] if best else None
     out.chose = chose
     if chose is None:
         out.outcome, out.why = "missed", "The model pointed at nothing it could pick"
@@ -275,16 +279,65 @@ def replay_policy(actions: np.ndarray, chunk: int = 20, fps: int = 10) -> Callab
     return policy
 
 
+# --------------------------------------------------------------------------- depalletizing
+def run_depal(seed: int, point_fn: Callable[[np.ndarray, str], tuple[float, float]], size: tuple[int, int] = (320, 240),
+              video_dir: str | None = None, fps: int = 5, mode: str | None = None) -> Outcome:
+    """A pick-point model clears a depalletizing scene closed loop: before every pick it looks at the
+    pallet camera and points at the next box; depth gives the spot and the face, the planner moves.
+    Success = every box the arm can reach went to the outfeed (or back onto the stack)."""
+    from . import depal
+    from .datasets import _VideoOut
+    t0 = time.perf_counter()
+    sc = depal.build(seed, mode)
+    out = Outcome(seed, sc.task["instruction"])
+    vid, holder = None, {}
+    w, h = (int(v) // 2 * 2 for v in size)
+
+    def on_frame(ep) -> None:
+        r = holder.get("r")
+        if r is None:
+            r = holder["r"] = mujoco.Renderer(ep.eng.model, h, w)
+        r.update_scene(ep.eng.data, camera=ep.cams["top"])
+        vid.write(r.render())
+    if video_dir:
+        out.video = os.path.join(video_dir, f"rollout_depalletize_{seed}.mp4")
+        vid = _VideoOut(out.video, w, h, fps)
+    try:
+        ep = depal.Episode(sc, fps=fps, size=(w, h), on_frame=on_frame if vid is not None else None)
+        res = ep.run(chooser=depal.model_chooser(point_fn), max_fails=4)
+    finally:
+        if holder.get("r") is not None:
+            holder["r"].close()
+        if vid is not None:
+            vid.close()
+    out.outcome, out.why = res.outcome, res.why
+    out.seconds = res.seconds
+    out.extra.update({k: v for k, v in res.to_dict().items() if k in ("mode", "boxes", "cleared", "restacked",
+                                                                          "out_of_reach", "picks", "knocked_at_pick")})
+    out.wall = time.perf_counter() - t0
+    return out
+
+
 def summarize(outcomes: list[Outcome]) -> dict:
     n = len([o for o in outcomes if o.outcome != "unreachable"])
     kinds: dict[str, int] = {}
     for o in outcomes:
         kinds[o.outcome] = kinds.get(o.outcome, 0) + 1
     ok = kinds.get("success", 0)
-    return {"scenes": len(outcomes), "judged": n, "success": ok,
+    picks: dict[str, int] = {}
+    for o in outcomes:                              # depalletizing: every pick counts too
+        for k, v in (o.extra.get("picks") or {}).items():
+            picks[k] = picks.get(k, 0) + v
+    more = {}
+    if picks:
+        total = sum(picks.values())
+        more = {"picks": picks, "pick_success_rate": round(picks.get("success", 0) / total, 3) if total else 0.0,
+                "boxes_cleared": sum(o.extra.get("cleared", 0) for o in outcomes),
+                "boxes": sum(o.extra.get("boxes", 0) for o in outcomes)}
+    return {"scenes": len(outcomes), "judged": n, "success": ok, **more,
             "success_rate": round(ok / n, 3) if n else 0.0, "outcomes": kinds,
             "mean_sim_s": round(float(np.mean([o.seconds for o in outcomes if o.success])), 2) if ok else None,
             "seconds_per_scene": round(float(np.mean([o.wall for o in outcomes])), 2) if outcomes else None}
 
 
-__all__ = ["Outcome", "Observation", "run_pickpoint", "run_policy", "replay_policy", "summarize", "math"]
+__all__ = ["Outcome", "Observation", "run_pickpoint", "run_policy", "run_depal", "replay_policy", "summarize", "math"]

@@ -418,6 +418,13 @@ class MainWindow(QMainWindow):
             self.open_palletize()
         elif kind == "ai_pick":
             self.open_ai_pick(index=index)
+        elif kind == "depalletize":
+            try:
+                res = self.session.stack.run("depalletize", {"robot": rid, "index": index})
+                self.pstate.set_step(res["step"])
+                self._hint("Depalletize: press ▶ in Run mode  ·  💥 Knock over the stack while it runs")
+            except CommandError as e:
+                self._hint(str(e))
         elif kind == "wait":
             try:
                 res = self.session.stack.run("add_step", {"robot": rid, "type": "wait", "seconds": 1.0,
@@ -742,7 +749,14 @@ class MainWindow(QMainWindow):
             n = len(self.pstate.steps())
             self.hud_lbl.setText(f"{n} step{'s' * (n != 1)}   ·   cycle {s.cycle_time:.1f} s" if n else
                                  "No steps yet")
-        elif self.mode == "Run":
+        elif self.mode in ("Run", "Train") and s.depal_card() is not None:
+            st = s.live.status() if s.live is not None else None
+            self.hud_lbl.setText(f"t {s.run_time:.1f} s   ·   " +
+                                 (f"{st['cleared']} / {st['boxes']} boxes cleared" if st else "depalletize") +
+                                 f"   ·   {self.last_fps:.0f} fps")
+            if s.playing or was_playing:
+                self.runbar.refresh()
+        elif self.mode in ("Run", "Train"):
             self.hud_lbl.setText(f"t {s.run_time:.2f} s   ·   cycle {s.cycle_time:.1f} s   ·   "
                                  f"{self.last_fps:.0f} fps")
             if s.playing or was_playing:

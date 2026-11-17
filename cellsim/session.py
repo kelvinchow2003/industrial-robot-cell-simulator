@@ -32,6 +32,7 @@ class Session:
         self.speed = 1.0          # playback speed multiplier (Run mode)
         self.loop = False         # restart the program when it ends
         self.runner: ProgramRunner | None = None
+        self.live = None          # a Depalletize card running closed loop (sim/depal.Live)
         self.revision = 0         # bumped on every change (plan cache key)
         self._plans: dict[str, planner.Plan] = {}
         self._plans_rev = -1
@@ -54,6 +55,7 @@ class Session:
     def _on_command(self, cmd: Command | None, structural: bool) -> None:
         self.revision += 1
         self.runner = None                 # any edit ends a run: back to the start pose
+        self.live = None
         self.playing = False
         if structural or cmd is None:
             self.rebuild()
@@ -77,7 +79,7 @@ class Session:
         self.stack._undo.clear()
         self.stack._redo.clear()
         self.revision += 1
-        self.runner, self.playing = None, False
+        self.runner, self.playing, self.live = None, False, None
         self.rebuild()
         self._notify()
 
@@ -98,11 +100,15 @@ class Session:
 
     @property
     def run_time(self) -> float:
+        if self.live is not None:
+            return self.live.t
         return self.runner.t if self.runner else 0.0
 
     @property
     def run_length(self) -> float:
         """How long this run lasts: the cycle, plus any time robots wait for conveyors."""
+        if self.live is not None:
+            return self.live.t
         return max(self.cycle_time, self.runner.duration if self.runner else 0.0)
 
     # ---- running ----------------------------------------------------------------
@@ -114,15 +120,42 @@ class Session:
                 self.rebuild()
                 return
 
+    def depal_card(self) -> tuple[str, dict] | None:
+        """(robot, step) of the first Depalletize card in any program, if there is one."""
+        for rid, prog in self.cell.programs.items():
+            for st in prog.get("steps", []):
+                if st.get("type") == "depalletize":
+                    return rid, st
+        return None
+
     def start_run(self) -> None:
         """Back to t = 0 and start every robot's program (physics on)."""
         self._check_pools()
         self.engine.reset()
         self.runner = ProgramRunner(self.engine, self.plans())
+        self.live = None
+        card = self.depal_card()
+        if card is not None:                    # closed loop: looks before every pick (sim/depal.py)
+            from .sim import depal
+            if depal.check(self.cell, *card) is None:
+                self.live = depal.Live(self, *card)
         self.playing = True
 
+    def knock(self, speed: float | None = None, angle: float | None = None, from_layer: int | None = None) -> dict:
+        """Shove the stack while a Depalletize card runs (or now, between runs)."""
+        if self.live is not None and not self.live.done:
+            self.live.knock(speed, angle, from_layer)
+            return {"knocked": True, "while": "running"}
+        card = self.depal_card()
+        if card is None:
+            raise ValueError("Knocking is for a Depalletize card's stack — add one first")
+        from .sim import depal
+        task = depal.task_from_cell(self.cell, *card)
+        pushed = depal.knock(self.engine, task, speed, angle, from_layer)
+        return {"knocked": bool(pushed), "boxes": pushed}
+
     def play(self) -> None:
-        if self.runner is None or self.finished:
+        if (self.runner is None and self.live is None) or self.finished:
             self.start_run()
         self.playing = True
 
@@ -131,6 +164,8 @@ class Session:
 
     @property
     def finished(self) -> bool:
+        if self.live is not None:
+            return self.live.done
         return self.runner is not None and self.runner.t >= self.runner.duration + SETTLE_S
 
     def tick(self, wall_dt: float) -> None:
@@ -138,9 +173,12 @@ class Session:
         (capped so a stall never triggers a huge catch-up burst)."""
         if not self.playing:
             return
-        if self.runner is None:
-            self.runner = ProgramRunner(self.engine, self.plans())
-        self.engine.step(min(wall_dt, 0.1) * self.speed, control=self.runner)
+        if self.live is not None:
+            self.live.tick(min(wall_dt, 0.1) * self.speed)
+        else:
+            if self.runner is None:
+                self.runner = ProgramRunner(self.engine, self.plans())
+            self.engine.step(min(wall_dt, 0.1) * self.speed, control=self.runner)
         if self.finished:
             if self.loop:
                 self.start_run()
@@ -150,6 +188,13 @@ class Session:
     def seek(self, t: float) -> None:
         """Jump to time t of the run (re-simulates from the start; physics is deterministic)."""
         playing = self.playing
+        if self.depal_card() is not None:          # closed loop: re-run it from the start up to t
+            self.start_run()
+            if self.live is not None:
+                while self.live.t < t - 1e-9 and not self.live.done:
+                    self.live.tick(min(t - self.live.t, 0.25))
+            self.playing = playing
+            return
         self._check_pools()
         self.engine.reset()
         self.runner = ProgramRunner(self.engine, self.plans())
@@ -158,7 +203,18 @@ class Session:
         self.playing = playing
 
     def step_to_next(self) -> str | None:
-        """Run to the end of the current program step (of the longest program) and pause."""
+        """Run to the end of the current program step (of the longest program) and pause.
+        A running Depalletize card: to the end of the current pick."""
+        if self.depal_card() is not None:
+            if self.live is None or self.live.done:
+                self.start_run()
+            if self.live is not None:
+                n = len(self.live.ep.result.looks)
+                t_end = self.live.t + 120.0
+                while not self.live.done and len(self.live.ep.result.looks) == n and self.live.t < t_end:
+                    self.live.tick(0.25)
+            self.playing = False
+            return None
         if self.runner is None or self.finished:
             self._check_pools()
             self.engine.reset()
@@ -181,10 +237,15 @@ class Session:
     def reset(self) -> None:
         self.engine.reset()
         self.runner = None
+        self.live = None
 
     def run_headless(self, extra: float = SETTLE_S) -> dict:
         """Run every program from the start to the end (plus settling) and report."""
         self.start_run()
+        if self.live is not None:
+            self.live.run_all()
+            self.playing = False
+            return self.report()
         guard = self.cycle_time * 3 + 120.0
         while not self.runner.done and self.runner.t < guard:
             self.engine.step(max(min(self.runner.duration - self.runner.t, 2.0), 0.05), control=self.runner)
@@ -238,7 +299,9 @@ class Session:
         pallets = self._pallet_report()
         if pallets:
             out["pallets"] = pallets
-        if self.runner is not None:
+        if self.live is not None:
+            out["depalletize"] = self.live.status()
+        elif self.runner is not None:
             # parts nobody picked that still moved: something bumped them (arm, tool or a carried part)
             out["knocked_parts"] = knocked
         return out

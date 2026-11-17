@@ -31,7 +31,7 @@ import numpy as np
 
 from .cell import Cell, CellObject
 
-STEP_TYPES = ("move", "pick", "place", "wait", "palletize", "ai_pick")
+STEP_TYPES = ("move", "pick", "place", "wait", "palletize", "ai_pick", "depalletize")
 MOTIONS = ("joint", "linear")
 
 #: Pointing straight down, yaw 0 (tool z = world -z).
@@ -50,6 +50,7 @@ STEP_STYLE = {
     "wait": ("⏱", "#f1f3f5"),
     "palletize": ("📦", "#fff1d6"),
     "ai_pick": ("🤖", "#ece6ff"),
+    "depalletize": ("📤", "#e2f4ef"),
 }
 
 
@@ -100,6 +101,10 @@ def make_step(stype: str, sid: str, **kw) -> dict:
     if stype == "ai_pick":
         step.update(instruction=str(kw.get("instruction", "")), decision=kw.get("decision"),
                     speed=float(kw.get("speed", 1.0)))
+        return step
+    if stype == "depalletize":
+        step.update(pallet=kw.get("pallet"), outfeed=kw.get("outfeed"), mode=str(kw.get("mode") or "continue"),
+                    planner=str(kw.get("planner") or "teacher"))
         return step
     if stype == "palletize":
         from .pallet_pattern import DEFAULT_SPEC
@@ -188,6 +193,9 @@ def step_title(cell: Cell, step: dict) -> str:
         return f"Palletize {pal.name}" if pal else "Palletize"
     if t == "ai_pick":
         return f"AI: {step.get('instruction') or 'pick'}"
+    if t == "depalletize":
+        pal = cell.objects.get(step.get("pallet") or "")
+        return f"Depalletize {pal.name}" if pal else "Depalletize"
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"
@@ -203,6 +211,8 @@ def step_subtitle(cell: Cell, step: dict) -> str:
         return palletize_summary(cell, step)
     if t == "ai_pick":
         return ai_summary(cell, step)
+    if t == "depalletize":
+        return depal_summary(cell, step)
     ref = cell.objects.get(step.get("ref") or "")
     mot = "straight" if step.get("motion") == "linear" else "free move"
     spd = f" · {step.get('speed', 1.0) * 100:.0f}%" if abs(step.get("speed", 1.0) - 1.0) > 1e-6 else ""
@@ -226,6 +236,9 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
                      decided=bool(dd), summary=ai_summary(cell, s),
                      **({"part": dd.get("part"), "target": dd.get("target"), "reason": dd.get("reason"),
                          "planner": dd.get("planner"), "model": dd.get("model")} if dd else {}))
+        elif s["type"] == "depalletize":
+            d.update(pallet=s.get("pallet"), outfeed=s.get("outfeed"), mode=s.get("mode"), planner=s.get("planner"),
+                     summary=depal_summary(cell, s))
         elif s["type"] == "palletize":
             d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
                      summary=palletize_summary(cell, s), **pattern_mm(s.get("pattern") or {}))
@@ -262,6 +275,22 @@ def ai_summary(cell: Cell, step: dict) -> str:
     p, t = cell.objects.get(d.get("part") or ""), cell.objects.get(d.get("target") or "")
     who = {"claude": "Claude", "offline": "offline", "mcp": "Claude (MCP)"}.get(d.get("planner"), d.get("planner"))
     return f"{p.name if p else d.get('part')} → {t.name if t else d.get('target')} · {who}"
+
+
+DEPAL_MODES = {"continue": "keep going", "restack": "restack fallen boxes"}
+
+
+def depal_summary(cell: Cell, step: dict) -> str:
+    """"12 boxes → Outfeed · keep going · teacher" (or what's missing)."""
+    from . import depal
+    try:
+        task = depal.task_from_cell(cell, None, step)
+    except ValueError as e:
+        return str(e.args[0]) if e.args else "not set up"
+    out = cell.objects.get(step.get("outfeed") or "")
+    pl = step.get("planner", "teacher")
+    who = "teacher (sees everything)" if pl == "teacher" else f"model {pl[6:]}" if pl.startswith("model:") else pl
+    return f"{len(task['boxes'])} boxes → {out.name if out else '?'} · {DEPAL_MODES.get(step.get('mode'), step.get('mode'))} · {who}"
 
 
 def palletize_summary(cell: Cell, step: dict) -> str:

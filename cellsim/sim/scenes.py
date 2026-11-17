@@ -43,6 +43,8 @@ TEMPLATES: dict[str, Template] = {t.key: t for t in [
              (1, 3), "move the {colour} {kind} to the other table"),
     Template("pick_colour", "Pick by colour", "3–5 parts in different colours; pick the one named",
              (3, 5), "pick the {colour} {kind} and put it on the other table"),
+    Template("depalletize", "Depalletize", "A 2–3 layer box stack that may get knocked over; clear it onto "
+             "the outfeed (or restack the fallen boxes first)", (8, 24), "depalletize the boxes onto the conveyor"),
 ]}
 
 
@@ -78,6 +80,8 @@ class Scene:
 def check(template: str, family: str) -> None:
     if template not in TEMPLATES:
         raise ValueError(f"Unknown template '{template}'. Templates: {', '.join(TEMPLATES)}")
+    if template == "depalletize" and family not in ("mixed", "box"):
+        raise ValueError("Depalletizing is done with boxes (family 'box')")
     if family != "mixed" and family not in FAMILIES:
         raise ValueError(f"Unknown part family '{family}'. Families: mixed, {', '.join(FAMILIES)}")
 
@@ -87,6 +91,9 @@ def build(template: str = "pick_place", seed: int = 0, family: str = "mixed", gr
     ``grasp_noise_mm`` shifts the planned grasp off the part's centre (σ, mm): some grasps then
     miss or slip — the failures a model learns from."""
     check(template, family)
+    if template == "depalletize":                    # its own scene (sim/depal.py)
+        from . import depal
+        return depal.build(seed)
     tpl = TEMPLATES[template]
     rng = np.random.default_rng([int(seed), sum(map(ord, template))])
     fam = FAMILIES[family if family != "mixed" else str(rng.choice(sorted(FAMILIES)))]

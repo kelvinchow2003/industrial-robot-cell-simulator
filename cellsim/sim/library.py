@@ -107,6 +107,8 @@ ITEMS: list[LibraryItem] = [
                 {"size": [3.0, 0.6, 0.75], "speed": 0.3, "feed": "carton"}),
     LibraryItem("conveyor_empty", "Conveyor (empty)", "Drop a part on it", "Conveyors", "conveyor",
                 {"size": [2.0, 0.6, 0.75], "speed": 0.3, "feed": None}),
+    LibraryItem("conveyor_out", "Outfeed conveyor", "Takes parts away", "Conveyors", "conveyor",
+                {"size": [2.0, 0.6, 0.75], "speed": 0.4, "feed": None, "sink": True}),
     LibraryItem("overhead_camera", "Overhead camera", "Looks straight down", "Cameras", "camera",
                 {"aim": None, "mount_height": 2.0, "fov": 58.0}),
     LibraryItem("side_camera", "Side camera", "Aims at the cell", "Cameras", "camera",

@@ -283,11 +283,9 @@ class TrainPage(QFrame):
         if cur:
             self.dataset.setCurrentText(cur)
         self.dataset.blockSignals(False)
-        try:
-            self.dataset.currentIndexChanged.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        self.dataset.currentIndexChanged.connect(self._suggest_name)
+        if not getattr(self, "_ds_hooked", False):
+            self.dataset.currentIndexChanged.connect(self._suggest_name)
+            self._ds_hooked = True
         self._suggest_name()
         sel = select or (self.list.currentItem().data(Qt.ItemDataRole.UserRole) if self.list.currentItem() else None)
         self.list.blockSignals(True)
@@ -539,7 +537,8 @@ class EvalPage(QFrame):
 
     def _show_result(self) -> None:
         name = self.model.currentText()
-        self.player.load([], text="Videos of the policy's attempts appear here")
+        self.player.load([])
+        self.player.setVisible(False)
         self.scene_info.setText("")
         if not name:
             self.big.setText("")
@@ -557,7 +556,11 @@ class EvalPage(QFrame):
             self.list.clear()
             return
         self.big.setText(f"{round(ev['success_rate'] * 100)} % success")
-        self.summary.setText(self._outcomes(ev) + f" · {ev['judged']} new scenes (seeds {ev['first_seed']}…) · "
+        extra = ""
+        if ev.get("picks"):                         # depalletizing: every pick and every box count too
+            extra = (f" · {round(ev['pick_success_rate'] * 100)} % of picks held · "
+                     f"{ev.get('boxes_cleared', 0)} / {ev.get('boxes', 0)} boxes cleared")
+        self.summary.setText(self._outcomes(ev) + extra + f" · {ev['judged']} new scenes (seeds {ev['first_seed']}…) · "
                              f"{ev.get('seconds_per_scene', '?')} s each · {ev.get('evaluated', '')}")
         self._fill(models.evaluation_detail(name))
         if self.list.count():
@@ -571,8 +574,14 @@ class EvalPage(QFrame):
                 f"seed {r['seed']} · {r.get('sim_s', 0)} s simulated"]
         if r.get("point_uv"):
             bits.append(f"pointed at {r['point_uv']}" + (f" → {r['chose']}" if r.get("chose") else ""))
+        if r.get("picks"):                          # depalletizing
+            pk = ", ".join(f"{v} {k}" for k, v in r["picks"].items())
+            bits.append(f"{r.get('cleared', 0)} / {r.get('boxes', 0)} boxes cleared · {r.get('mode', '')}"
+                        + (f" · knocked before pick {r['knocked_at_pick'] + 1}" if r.get("knocked_at_pick") is not None
+                           else "") + f" · picks: {pk}")
         self.scene_info.setText("<br>".join(bits))
         v = r.get("video")
+        self.player.setVisible(bool(v))               # pick-point scenes have no video; policies' failures do
         if v:
             try:
                 import av
@@ -581,5 +590,4 @@ class EvalPage(QFrame):
                 self.player.load(frames, 10)
                 return
             except (OSError, ValueError):
-                pass
-        self.player.load([], text="No video for this scene")
+                self.player.setVisible(False)
