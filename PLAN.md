@@ -356,7 +356,7 @@ Changes from rev 2:
 | **3** | **Parts** (≈2 wk) | Carton/bottle/tray/bag generators, CAD import dialog (drag from Explorer), weight → inertia, collision fitting, grasp-point clicking, part library | A STEP part at 2.5 kg reads 2.5 kg in MuJoCo; a 6-layer stack is stable; Claude imports a part by path |
 | **4** | **Grippers** (≈2 wk) | Library (vacuum zoned, jaw, Robotiq 2F-85, bag fork/clamp), drag-onto-flange mounting, custom gripper wizard, assisted/physical grasp | Pick & place works with every gripper; Claude mounts and configures one |
 | **5** | **Palletizing + conveyors** (≈3 wk) | Conveyor, spawner, photo-eye; wizard + drag-and-drop layer editor; cartons/bags/packs; multi-pick; diagnostics | A 5-layer EUR interlock pallet built in < 10 min by hand **and** from one prompt to Claude; runs at ≥1× real time |
-| **6** | **AI picking: build + train a model in the app** (≈6–8 wk, §4.9) — 6a cameras + VLM planner + AI pick card (demo first) · 6b contact grasping + scene randomiser + expert demos + LeRobot datasets · 6c Train mode: grasp network, ACT / SmolVLA training on the RTX 2060, evaluation · 6e depalletizing that recovers from a knocked-over stack (§18) · 6d (later) cloud VLA fine-tune export / import + optional RL | Contact grasp mode, sim cameras, task templates, expert demos, dataset browser, training worker, evaluation, AI pick card, MCP tools | From the app (and from one prompt to Claude): generate 1,000 randomised bin-picking episodes, train a policy on the RTX 2060, and evaluate it at ≥ 80 % success on unseen scenes; the "pick the red can" demo works with the VLM planner |
+| **6** | **AI picking: build + train a model in the app** (≈6–8 wk, §4.9) — 6a cameras + VLM planner + AI pick card (demo first) · 6b contact grasping + scene randomiser + expert demos + LeRobot datasets · 6c Train mode: grasp network, ACT / SmolVLA training on the RTX 2060, evaluation · 6e depalletizing that recovers from a knocked-over stack (§18) · 6f picking parts that move — off a running belt, falling, or thrown — from a static depth camera (§19) · 6d (later) cloud VLA fine-tune export / import + optional RL | Contact grasp mode, sim cameras, task templates, expert demos, dataset browser, training worker, evaluation, AI pick card, MCP tools | From the app (and from one prompt to Claude): generate 1,000 randomised bin-picking episodes, train a policy on the RTX 2060, and evaluate it at ≥ 80 % success on unseen scenes; the "pick the red can" demo works with the VLM planner |
 | **7** | **Rail, multi-robot, machine tending** (≈3 wk) | Lift/track (generic + presets), RailMove, robot models batch 2 (UR5e/UR3e), signals, shared zones, scheduler + Gantt, CNC prop, templates | A UR20 on a lift builds an 8-layer pallet; two robots share an infeed with no collisions; Claude builds both cells |
 | **8** | **Browser viewer + gallery** (≈2 wk) | HTML replay export, gallery site, one-click Publish, `export_web`/`publish_gallery` tools | A recorded two-robot run plays smoothly on a phone; publishing gives a link in one click |
 | **9** | **Demo polish** (≈2 wk) | Present mode, camera fly-throughs, MP4/GIF, logo, spec-sheet PDF, onboarding/empty states, model batches 3–4 (UR7e/UR12e/UR16e, UR15/newest) | All usability targets in §2.5 are met by a first-time user |
@@ -715,3 +715,69 @@ without that part the cell still opens and the part shows as a red box.
 - Boxes **out of reach** (shoved far, or tight against the pedestal) are left and reported.
 - With a model, *which* box and *where* come from the camera. *Where a restacked box goes* still comes from the cell's state (a real cell tracks its pattern).
 - The arm itself isn't checked against boxes when planning (contact physics shows any knock).
+
+## 19. Phase 6f (added 2026-11-24): picking parts that move — off a belt, falling, thrown
+
+**Goal:** the robot picks a part that is **moving**: riding a running belt at whatever angle it landed, dropping out of a chute, or thrown across the cell. The camera is **static**. The robot must work out each part's **position, orientation, velocity and spin** from the camera alone, intercept it within the arm's real limits, and let **MuJoCo contact physics** decide whether it holds.
+
+**Design** (`sim/tracking.py`):
+1. **Perception, depth only.** A static overhead depth camera (30 fps over a belt, 60 fps for flight), with Gaussian depth noise (1.5 mm) and 20 ms latency. The empty cell is the background. The robot is masked out using its own known pose (self-filtering, as real cells do). Whatever stands out by more than 10 mm becomes a blob, deprojected into 3-D points.
+   - The **top face** is found by RANSAC: the plane facing up that most upper points lie on. This leaves out the side-face strips an off-axis camera also sees.
+   - In the face's plane, a **minimum-area rectangle** gives the centre and yaw. A **corner test** tells boxes from cylinders: a circle leaves its square's corners empty.
+   - The **product** comes from the cell's catalogue (the line knows its SKUs), matched on footprint and shape. That gives the height, hence the centre.
+   - A small face's tilt is mostly noise, so the fitted normal is trusted only as far as the face is large enough.
+   - The simulator's truth is **only used to score** the estimates.
+2. **Tracking.** A Kalman filter per part for position and velocity: **ballistic** (known g) in the air, constant velocity when resting on a support (floor, table or belt, each only over its own footprint). A second filter holds yaw and spin, wrapped at the product's symmetry (180°, 90° for square, none for a cylinder). The product is a majority vote over frames. A track is "locked on" after 5 frames with σ < 6 mm and < 80 mm/s.
+3. **Interception.** The arm is a **servo**: inverse kinematics of the moving target every 8 ms, a joint controller limited to the UR's joint speeds, and 15–30 rad/s² acceleration. Ordinary moves are synchronised trapezoidal `movej`s.
+   - **Belt:** pick the most downstream part. Find the earliest time the arm can be above it inside the pick window. Wait there, then **ride along** (conveyor tracking), come down with the jaw turned to the predicted yaw, close, and lift off while still moving. Place it squared on the table.
+   - **In the air:** search the predicted path for the highest catch height the arm can reach in time, re-aimed at every new frame. Wait there with the **Catch gripper** facing back along the incoming velocity, like a **glove** (straight up for a drop, at most 45° over for a throw).
+     - The jaw is turned to the part's predicted yaw at the catch: across a box's short side, across a cylinder's line of flight. The tilt is reduced until the box fits the opening.
+     - In the last 0.22 s the arm **moves with the part** (45 % of its speed) to soften the catch. The jaw closes when its **through-beam sensor** breaks.
+     - Then the arm brakes, turns the part over, and sets it down squared. Its place in the jaw is taken from the gripper's geometry: on the palm.
+4. **The Catch gripper** (`catch_jaw`, new): a fast pneumatic parallel jaw (0–160 mm, about 35 ms to close, 220 N) with 110 mm pads and a **foam palm** the part lands on. It catches from below and picks from above.
+5. **Free-running belt** (`conveyor.params["free"]`, new): no end stop, no guides squaring or centring the parts, no accumulation. Parts keep their angle and offset. What nobody picks runs off the end into the reject bin (taken away, reported missed).
+
+| Piece | What it is |
+|---|---|
+| **Scene** (template `moving`, family `belt` / `fall` / `throw` / `mixed`) | A UR10e on a low pedestal; the jaw (belt) or the Catch gripper (air); a place table; a part buffer; the tracking camera; random lighting; a 3-product catalogue (a box, a can, a square block, sizes varied per seed); 6–8 parts with a launch schedule paced to the robot's cycle. Belt 0.15–0.32 m/s with random angle and offset; drops from 2.3–2.5 m, some tossed up first, spinning up to 4 rad/s; throws from 2.35 m away with a flight of 0.75–0.95 s. |
+| **Card** (`track_pick`, 🎯) | One card runs it all, live in Run mode (the Run bar shows what the robot is doing, parts placed, parts tracked and parts not caught). It is checked when planned: a jaw gripper, the Catch gripper for parts in the air, a free-running belt, parts that fit the jaw. |
+| **Claude (MCP)** | `load_random_scene(template='moving', family=…)`, `run_program`, and new `moving_status`: what the robot believes about each tracked part right now (position, velocity, yaw, spin, in flight, locked on). After a run, every part's outcome and the estimate errors against the truth. 71 tools. |
+| **Evaluation** | `scripts/track_eval.py --motion … --seeds … [--video]`: per-seed JSON (outcome per part with the reason, estimate errors at commit and at grasp, tracking error statistics) and an mp4 (side view, status line, depth-foreground inset with the tracks). `scripts/track_frames.py` pulls stills. |
+| **Monitoring** | An independent monitor agent ran the scenes with video, looked at the frames and reported problems while this was built (see results). |
+
+**Bugs found on the way** (they affect other parts of the app too):
+- The Catch gripper first had **no fingers**: `add_gripper` only built slide fingers for `jaw` and `clamp`, so it fell through to a vacuum cup.
+- **MuJoCo sleeping:** writing the state of a sleeping body is lost. On waking, MuJoCo restored a stale velocity, so a can launched with a gentle spin came out tumbling at 12 rad/s. Launched parts now never sleep.
+- **Half-pixel offset** in deprojection: 2–3 mm of bias. (`vision.Frame.deproject` still has it.)
+- A **min-jerk profile** timed like a trapezoid is 1.9× over the speed limit at its peak. The servo saturated and moves dragged on; a UR-style trapezoid fixed it.
+
+**Results (2026-11-25).** 6 unseen seeds per motion, judged at the **end** of each run: a part counts only if it stands upright on the table then.
+
+| | Placed | Estimate error when the robot commits (median) | Main failures |
+|---|---|---|---|
+| **Belt** (0.15–0.32 m/s, random angle) | **40 / 48 (83 %)** | 2.2 mm; yaw ≈ 0.3° | 3 "never in the jaw", 3 slipped, 1 not held, 1 left the window while the robot was busy |
+| **Falling** (from 2.3–2.5 m, spinning) | **25 / 36 (69 %)** | 1.2 mm, 12 mm/s | 6 knocked over later (cause still open), 2 too far off for the arm in time |
+| **Thrown** (~1.6 m, 0.75–0.95 s flight) | **17 / 36 (47 %)** | 7.5 mm, 25 mm/s | 8 not standing when set down (cans caught in a tilted glove), 5 slipped, 2 knocked over |
+
+- The squared placements are within 1.5° on the belt.
+- Over whole flights, tracking is about 2–6 mm and 2–30 mm/s; yaw is under 1°; spin is within 1–18°/s.
+- A simulated run takes about 1–2× real time on an idle machine.
+
+**What the monitor agent found and how each was fixed:**
+- The catch gripper had no fingers: it was built as a vacuum cup.
+- Parts were ripped out by the table edge during the flip after a catch. Fixed by rising to 0.40 m above the table first.
+- The returning wrist swept parts off the table. Fixed by retreating high before turning over.
+- The arm reached over parts already standing there. Fixed by filling spots farthest-first, and only spots the arm can reach.
+- Fingers went into the table and belt. Fixed with more clearance and by opening only 25 mm to let go.
+- A can was taken for a square block on the belt. Fixed by using the height above the belt.
+- Several scoring bugs: outcomes were overwritten, "placed" was given to parts lying on their side, and reasons were stale.
+
+**Known limits / next:**
+- Thrown cans caught in a tilted glove are held tilted and often fall over when set down. Tilting the place pose to stand them upright was tried and caused unreachable poses. A re-grip station or placing into a tote would fix it.
+- Caught parts are placed upside down: they're caught from below and flipped.
+- Belt cans are sometimes knocked by the jaw. A slower final approach, or a slimmer jaw, would help.
+- The UR10e model caps every joint at 120°/s; the real wrists do 180°/s. Catches are limited by wrist turn time.
+- `vision.Frame.deproject` still has the half-pixel offset.
+- Not yet: training a perception model on these scenes (perception is classical: RANSAC + Kalman), a rotary table, tumbling parts.
+
+**Also fixed on the way:** `depal.Live.tick` and `tracking.Live.tick` could stall forever when asked for the last few ms (`run_program` hung).

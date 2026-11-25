@@ -1,0 +1,1671 @@
+"""
+Picking parts that move (PLAN §19, Phase 6f): off a running belt, out of the air as they
+fall, or thrown across the cell.
+
+Everything is decided from a **static depth camera**, the way a real cell would have to:
+
+* **Perception** (:class:`Perception`): every camera frame is a depth image with sensor noise.
+  The empty cell is recorded once as the background; the robot is masked out using its own
+  known pose (self-filtering, as real cells do). What sticks out from the background is split
+  into blobs, each blob deprojected into 3-D points. The **top face** of each blob gives the
+  part's centre, its **yaw** (a minimum-area rectangle; circles have none) and which product
+  of the cell's catalogue it is (by footprint and shape) — that gives its height.
+  The simulator's ground truth is never used for deciding; only to score the estimates.
+* **Tracking** (:class:`Track`): a Kalman filter per part with position and velocity, and a
+  second one for yaw and spin. In the air the motion model is **ballistic** (gravity is
+  known); resting on the belt it is constant velocity. Frames reach the robot after a
+  processing **latency**, and every estimate is predicted forward to "now".
+* **Interception** (:class:`Episode`): the robot chooses a part, finds the earliest time it
+  can be there (its joints' real speed and acceleration limits), and goes:
+  - *belt* — comes down from above **moving with the part** (conveyor tracking), the jaw turned
+    to the part's predicted yaw, closes, lifts off while still moving, places it squared;
+  - *fall* / *throw* — waits below the predicted flight path with the **catch gripper** facing
+    up, the jaw turned to the part's predicted yaw at the catch, **moves down with the part**
+    to soften the catch, closes, then places it squared on the table.
+* The arm is driven by a **servo**: inverse kinematics of the moving target every 8 ms and a
+  joint-space controller limited to the UR's joint speeds and an acceleration limit. Contact
+  physics (MuJoCo) decides whether the part is held, slips, or bounces out.
+
+Plain data + MuJoCo; no Qt.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import mujoco
+import numpy as np
+
+from . import program as P
+
+MOTIONS = ("belt", "fall", "throw")
+INSTRUCTIONS = {"belt": "pick the parts off the moving belt and place them squared on the table",
+                "fall": "catch the falling parts and place them squared on the table",
+                "throw": "catch the thrown parts and place them squared on the table"}
+G = 9.81
+CTRL_DT = 0.008                  # servo: IK of the moving target this often (s)
+CHUNK = 0.05                     # the loop yields to the app this often (simulated s)
+#: joint acceleration limits (rad/s²): the base and shoulder carry the most
+JOINT_ACC = np.array([15.0, 15.0, 20.0, 30.0, 30.0, 30.0])
+FINGER_SPEED = 1.4               # each finger moves this fast (m/s) — a fast pneumatic jaw: ~35 ms to close
+FG_THRESH = 0.010                # a pixel is "something there" when it is this much nearer than the background (m)
+MIN_BLOB = 18                    # pixels
+#: catch profiles, softest first: (share of the part's speed the arm matches, ride-along before the catch (s),
+#: braking after it (s)) — the arm uses the softest it has time for
+CATCH_PROFILES = ((0.45, 0.22, 0.22), (0.3, 0.12, 0.18), (0.0, 0.05, 0.12))
+READY_RISE = 0.22               # in the air: the arm waits this far above the catch height (m)
+PICK_WINDOW = (-0.55, 0.5)       # belt: where along it (world y, m) the robot picks
+LATENCY = 0.020                  # camera exposure + processing: a frame reaches the robot this late (s)
+
+
+# --------------------------------------------------------------------------- products
+@dataclass(frozen=True)
+class Product:
+    """A product the line handles. Real cells know their SKUs; the camera tells which one it sees."""
+    key: str
+    shape: str                   # box | cylinder
+    size: tuple[float, float, float]     # box: L ≥ W, H ; cylinder: Ø, Ø, H
+    mass: float
+    colour: tuple[float, float, float]
+
+    @property
+    def grip_width(self) -> float:
+        """Width across the jaw: a box's short side, a cylinder's diameter."""
+        return float(self.size[1])
+
+    @property
+    def period(self) -> float:
+        """Yaw symmetry: a rectangle repeats every 180°, a square every 90°, a cylinder always."""
+        if self.shape == "cylinder":
+            return 0.0
+        return math.pi / 2 if abs(self.size[0] - self.size[1]) < 0.008 else math.pi
+
+
+def _catalogue(rng: np.random.Generator, motion: str) -> list[Product]:
+    u = rng.uniform
+    tall = motion != "belt"                      # parts caught in the air sit in tall pads
+    hmin, hmax = (0.07, 0.11) if tall else (0.05, 0.10)
+    out = []
+    w = u(0.045, 0.07)
+    out.append(Product("box", "box", (u(0.10, 0.15), w, u(hmin, hmax)), u(0.2, 0.7),
+                       (0.78 + u(-0.05, 0.05), 0.60 + u(-0.05, 0.05), 0.40)))
+    d = u(0.055, 0.075)
+    out.append(Product("can", "cylinder", (d, d, u(max(hmin, 0.09), 0.125)), u(0.25, 0.45),
+                       (0.85, 0.20 + u(0, 0.1), 0.18)))
+    s = u(0.06, 0.08)
+    out.append(Product("block", "box", (s, s, u(hmin, hmax)), u(0.15, 0.5), (0.20, 0.45, 0.85)))
+    return out
+
+
+# --------------------------------------------------------------------------- the scene
+def build(seed: int = 0, motion: str | None = None, count: int | None = None):
+    """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw) overrides the
+    seed's choice."""
+    from .cell import Cell
+    from .commands import CommandStack
+    from .scenes import Scene
+    rng = np.random.default_rng([int(seed), 4243])
+    u = rng.uniform
+    motion = motion or str(rng.choice(MOTIONS))
+    if motion not in MOTIONS:
+        raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
+    cell = Cell(name=f"Moving parts ({motion}) · seed {seed}")
+    run = CommandStack(cell).run
+    ped = run("add_object", {"item": "pedestal_low"})["id"]
+    rob = run("add_object", {"item": "ur10e", "on": ped})["id"]
+    run("mount_gripper", {"robot": rob, "gripper": "jaw" if motion == "belt" else "catch_jaw", "mode": "contact"})
+    # the table the parts go on: beside the belt, or close to the catch zone (a short swing)
+    table = run("add_object", {"item": "table", "object_name": "Place table",
+                               "pos": [0.12 if motion == "belt" else 0.25, -0.95, 0],
+                               "rpy": [0, 0, math.pi / 2]})["id"]
+    # parts wait on a buffer table well away from the robot (the feeder takes them from there)
+    buf = run("add_object", {"item": "table", "object_name": "Part buffer", "pos": [-1.6, 1.6, 0]})["id"]
+    products = _catalogue(rng, motion)
+    n = int(count or (8 if motion == "belt" else 6))
+
+    task = {"template": "moving", "seed": int(seed), "motion": motion, "robot": rob, "table": table,
+            "instruction": INSTRUCTIONS[motion], "products": [p.__dict__ | {"size": list(p.size), "colour": list(p.colour)}
+                                                              for p in products]}
+    if motion == "belt":
+        speed = round(u(0.15, 0.32), 3)
+        conv = run("add_object", {"item": "conveyor_empty", "object_name": "Belt",
+                                  "pos": [0.82, 0.0, 0], "rpy": [0, 0, math.pi / 2],
+                                  "params": {"size": [3.2, 0.5, 0.75], "speed": speed, "free": True}})["id"]
+        task.update(conveyor=conv, belt_speed=speed)
+        cam_xy, cam_h, fov = (0.82 + u(-0.05, 0.05), u(-0.1, 0.1)), 2.3 + u(-0.1, 0.1), 60.0 + u(-3, 3)
+        task["zone"] = {"centre": [0.82, 0.0, 0.75]}
+    else:
+        centre = np.array([0.72 + u(-0.04, 0.04), u(-0.08, 0.08), 0.95])
+        task["zone"] = {"centre": [float(v) for v in centre]}
+        if motion == "fall":
+            cam_xy, cam_h, fov = (float(centre[0]) + u(-0.1, 0.1), float(centre[1]) + u(-0.1, 0.1)), 3.3, 62.0 + u(-3, 3)
+        else:
+            cam_xy, cam_h, fov = (1.35 + u(-0.05, 0.05), u(-0.1, 0.1)), 3.3, 66.0 + u(-2, 2)
+    cam = run("add_object", {"item": "overhead_camera", "object_name": "Tracking camera",
+                             "pos": [float(cam_xy[0]), float(cam_xy[1]), 0],
+                             "params": {"mount_height": float(cam_h), "fov": float(fov)}})["id"]
+    task["camera"] = cam
+    cell.lighting = {"key": round(u(0.7, 1.3), 3), "fill": round(u(0.6, 1.4), 3), "ambient": round(u(0.8, 1.2), 3),
+                     "azimuth": round(u(-1.2, 1.2), 3), "tint": [1.0, 1.0, 1.0]}
+
+    # the parts, parked in a grid on the buffer table
+    bt = cell.get(buf)
+    parts, launches = [], []
+    t = 1.2
+    for k in range(n):
+        pr = products[int(rng.integers(len(products)))]
+        gx, gy = k % 5, k // 5
+        pos = [bt.pose.pos[0] - 0.45 + gx * 0.2, bt.pose.pos[1] - 0.25 + gy * 0.2, 0.75]
+        params = {"size": list(pr.size), "mass": round(pr.mass, 3), "color": [*pr.colour, 1.0],
+                  "friction": round(u(0.6, 0.9), 2)}
+        if pr.shape == "cylinder":
+            item = "can"
+            params.update(diameter=pr.size[0], shape="can", material="aluminium")
+        else:
+            item = "small_box"
+            params["material"] = "plastic"
+        pid = run("add_object", {"item": item, "object_name": f"{pr.key.title()} {k + 1}", "pos": pos,
+                                 "params": params})["id"]
+        parts.append(pid)
+        launches.append(_launch(rng, motion, task, pr, t) | {"part": pid, "product": pr.key})
+        # the feeder is paced to about the robot's cycle (catch / pick, place squared, back)
+        t += u(4.2, 5.6) if motion == "belt" else u(6.8, 8.0)
+    task.update(parts=parts, launches=launches)
+    prog = P.program_of(cell, rob, create=True)
+    prog["steps"] = [P.make_step("track_pick", "track1", motion=motion, table=table, camera=cam,
+                                 conveyor=task.get("conveyor"), zone=task["zone"], products=task["products"],
+                                 launches=launches, seed=int(seed))]
+    return Scene(cell, task)
+
+
+def _yaw_quat(yaw: float, tilt: tuple[float, float] = (0.0, 0.0)) -> list[float]:
+    R = P.rpy_matrix([tilt[0], tilt[1], yaw])
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, R.flatten())
+    return [float(v) for v in q]
+
+
+def _launch(rng, motion: str, task: dict, pr: Product, t: float) -> dict:
+    """Where and how a part enters the cell (bottom-centre position, orientation, velocity, spin)."""
+    u = rng.uniform
+    yaw = float(u(-math.pi, math.pi))
+    if motion == "belt":
+        half = (0.5 - max(pr.size[:2])) / 2 - 0.03
+        return {"t": round(t, 3), "pos": [0.82 + float(u(-half, half)), -1.45, 0.751], "quat": _yaw_quat(yaw),
+                "vel": [0.0, float(task["belt_speed"]), 0.0], "spin": [0.0, 0.0, 0.0]}
+    c = np.array(task["zone"]["centre"])
+    tilt = (float(u(-0.08, 0.08)), float(u(-0.08, 0.08)))
+    spin = [float(u(-0.4, 0.4)), float(u(-0.4, 0.4)), float(u(-4.0, 4.0))]
+    if motion == "fall":
+        # out of a chute high above the cell: a drop, sometimes tossed up a little first
+        p0 = c + [u(-0.12, 0.12), u(-0.12, 0.12), 0.0]
+        p0[2] = u(2.3, 2.5)
+        v0 = [u(-0.2, 0.2), u(-0.2, 0.2), u(-0.3, 0.6)]
+    else:
+        # thrown from a launcher across the cell, landing near the zone after a flight of T s
+        p0 = np.array([2.35 + u(-0.1, 0.1), u(-0.35, 0.35), u(0.9, 1.2)])
+        tgt = c + [u(-0.15, 0.15), u(-0.18, 0.18), u(-0.05, 0.1)]
+        T = u(0.75, 0.95)
+        v0 = (tgt - p0 - 0.5 * np.array([0, 0, -G]) * T * T) / T
+    pos = np.array(p0, float) - [0, 0, pr.size[2] / 2]          # bottom centre
+    return {"t": round(t, 3), "pos": [float(v) for v in pos], "quat": _yaw_quat(yaw, tilt),
+            "vel": [float(v) for v in v0], "spin": spin}
+
+
+# --------------------------------------------------------------------------- perception
+@dataclass
+class Detection:
+    t: float                      # when the frame was taken (sim time)
+    centre: np.ndarray            # 3-D centre of the part (m)
+    yaw: float | None             # yaw of the long side (rad), None for a cylinder
+    product: str
+    top_z: float
+    px: int                       # how many pixels it covered
+    tilt: float                   # top face tilt (rad)
+    face: np.ndarray | None = None        # middle of the top face
+    normal: np.ndarray | None = None      # top face normal
+
+
+class Perception:
+    """A static depth camera and what it makes of each frame."""
+
+    def __init__(self, eng, camera: str, products: list[Product], size=(400, 300), noise_mm: float = 1.5,
+                 rng: np.random.Generator | None = None):
+        from . import cameras
+        self.eng = eng
+        self.cam = cameras.resolve(eng.cell, camera)
+        self.products = products
+        self.w, self.h = int(size[0]), int(size[1])
+        self.noise = noise_mm / 1000.0
+        self.rng = rng if rng is not None else np.random.default_rng(0)
+        m = eng.model
+        self.cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, self.cam)
+        self.w, self.h = min(self.w, m.vis.global_.offwidth), min(self.h, m.vis.global_.offheight)
+        # geoms that belong to a robot (arm + gripper): masked out of every frame
+        robots = {r.id for r in eng.cell.robots()}
+        self.robot_geom = np.zeros(m.ngeom + 1, bool)
+        for g in range(m.ngeom):
+            b = int(m.geom_bodyid[g])
+            while b > 0 and m.body_parentid[b] > 0:
+                b = int(m.body_parentid[b])
+            if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or "") in robots:
+                self.robot_geom[g] = True
+        f = (self.h / 2) / math.tan(math.radians(float(m.cam_fovy[self.cid])) / 2)
+        self.K = np.array([[f, 0, self.w / 2], [0, f, self.h / 2], [0, 0, 1.0]])
+        vv, uu = np.mgrid[0:self.h, 0:self.w]
+        self._rx = (uu + 0.5 - self.w / 2) / f                 # ray through each pixel's centre (camera frame)
+        self._ry = -(vv + 0.5 - self.h / 2) / f
+        self.background: np.ndarray | None = None
+        self.supports: list[tuple] = []          # (top z, object) surfaces parts may rest on (set by the episode)
+        self.last_depth: np.ndarray | None = None
+        self.last_fg: np.ndarray | None = None
+
+    def _render(self):
+        from . import vision
+        m, d = self.eng.model, self.eng.data
+        r = vision._renderer(m, self.w, self.h)
+        mujoco.mj_forward(m, d)
+        r.enable_depth_rendering()
+        r.update_scene(d, camera=self.cam)
+        depth = r.render().copy()
+        r.disable_depth_rendering()
+        r.enable_segmentation_rendering()
+        r.update_scene(d, camera=self.cam)
+        seg = r.render().copy()
+        r.disable_segmentation_rendering()
+        gid = np.where(seg[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM), seg[..., 0], -1)
+        robot = self.robot_geom[np.clip(gid, 0, m.ngeom)] & (gid >= 0)
+        return depth, robot
+
+    def record_background(self, hide: list[str]) -> None:
+        """The empty cell, seen from the camera (``hide``: bodies to take out of view meanwhile)."""
+        m = self.eng.model
+        saved = []
+        for pid in hide:
+            b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, pid)
+            gs = np.flatnonzero(m.geom_bodyid == b)
+            saved.append((gs, m.geom_rgba[gs, 3].copy()))
+            m.geom_rgba[gs, 3] = 0.0
+        depth, robot = self._render()
+        for gs, a in saved:
+            m.geom_rgba[gs, 3] = a
+        bg = depth.copy()
+        bg[robot] = np.inf                # unknown behind the robot: filled in as the arm moves away
+        self.background = bg
+
+    def frame(self) -> list[Detection]:
+        """One frame: detections of every part in view."""
+        from scipy import ndimage
+        t = self.eng.time
+        depth, robot = self._render()
+        depth = depth + self.rng.normal(0.0, self.noise, depth.shape).astype(depth.dtype)
+        bg = self.background
+        # learn the background behind where the robot stood (it is never closer than the cell)
+        unknown = ~np.isfinite(bg) & ~robot
+        if unknown.any():
+            bg[unknown] = depth[unknown]
+        rob = ndimage.binary_dilation(robot, iterations=2)
+        fg = (bg - depth > FG_THRESH) & ~rob
+        fg = ndimage.binary_opening(fg, iterations=1)
+        self.last_depth, self.last_fg = depth, fg
+        lab, n = ndimage.label(fg)
+        out = []
+        if n == 0:
+            return out
+        Tc = np.eye(4)
+        Tc[:3, :3] = self.eng.data.cam_xmat[self.cid].reshape(3, 3)
+        Tc[:3, 3] = self.eng.data.cam_xpos[self.cid]
+        sizes = np.bincount(lab.ravel())
+        for k in range(1, n + 1):
+            if sizes[k] < MIN_BLOB:
+                continue
+            v, u = np.nonzero(lab == k)
+            z = depth[v, u].astype(float)
+            pc = np.column_stack([self._rx[v, u] * z, self._ry[v, u] * z, -z])
+            pw = pc @ Tc[:3, :3].T + Tc[:3, 3]
+            det = self._measure(t, pw)
+            if det is not None:
+                out.append(det)
+        return out
+
+    def _measure(self, t: float, pw: np.ndarray) -> Detection | None:
+        """Top face of a blob → centre, yaw, product."""
+        fit = _top_face(pw, self.rng)
+        if fit is None:
+            return None
+        top, nrm, c0 = fit
+        # a small face's tilt is mostly noise (a can's top is ~12 × 12 depth pixels): trust the fit only
+        # as far as the face is big enough to measure it, otherwise lean on "upright"
+        trust = float(np.clip((len(top) - 40) / 250.0, 0.0, 1.0))
+        if math.degrees(math.acos(min(1.0, abs(nrm[2])))) > 35:
+            trust = 0.0
+        nrm = trust * nrm + (1 - trust) * np.array([0.0, 0.0, 1.0])
+        nrm /= np.linalg.norm(nrm)
+        tilt = float(math.acos(min(1.0, abs(nrm[2]))))
+        # coordinates in the face's own plane (a tilted face seen in x-y would look shorter)
+        e1 = np.array([1.0, 0.0, 0.0]) - nrm * nrm[0]
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(nrm, e1)
+        uv = (top - c0) @ np.column_stack([e1, e2])
+        ang, (ext_a, ext_b), ctr, corners = _min_rect(uv)
+        # which product: footprint, and shape — a circle leaves the corners of its square empty
+        best, cost = None, math.inf
+        square_ish = corners > 0.025
+        # resting on a known surface (the belt): its height is measurable too — a can and a square block
+        # can have the same footprint
+        h_seen = None
+        for z, obj in self.supports:
+            if obj is not None and 0.03 < c0[2] - z < 0.2 and abs(nrm[2]) > 0.97:
+                from . import snapping
+                if snapping.contains(obj, c0[:2]):
+                    h_seen = float(c0[2] - z)
+        for p in self.products:
+            if p.shape == "cylinder":
+                cst = abs(ext_a - p.size[0]) + abs(ext_b - p.size[0]) + (0.04 if square_ish else 0.0)
+            else:
+                cst = abs(ext_a - p.size[0]) + abs(ext_b - p.size[1]) + (0.0 if square_ish else 0.04)
+            if h_seen is not None:
+                cst += 2.0 * abs(h_seen - p.size[2])
+            if cst < cost:
+                best, cost = p, cst
+        if best is None or cost > 0.06:
+            return None
+        if best.shape == "cylinder":
+            ctr = uv.mean(0)
+        face = c0 + e1 * ctr[0] + e2 * ctr[1]
+        centre = face - nrm * best.size[2] / 2
+        yaw = None
+        if best.shape != "cylinder":
+            d = e1 * math.cos(ang) + e2 * math.sin(ang)
+            yaw = _wrap(math.atan2(d[1], d[0]), math.pi)
+        return Detection(t, centre, yaw, best.key, float(face[2]), len(pw), tilt, face, nrm)
+
+
+def _top_face(pw: np.ndarray, rng, tol: float = 0.004):
+    """RANSAC: the plane facing up (within 40°) that most of the upper points lie on — the part's top
+    face, without the strips of side face a camera off to one side also sees. (points on it, normal, a point)"""
+    hi = pw[pw[:, 2] >= np.percentile(pw[:, 2], 40)]
+    if len(hi) < 12:
+        return None
+    best = None
+    for _ in range(48):
+        a, b, c = hi[rng.choice(len(hi), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        nn = float(np.linalg.norm(n))
+        if nn < 1e-9:
+            continue
+        n /= nn
+        if n[2] < 0:
+            n = -n
+        if n[2] < 0.75:
+            continue
+        cnt = int((np.abs((pw - a) @ n) < tol).sum())
+        if best is None or cnt > best[0]:
+            best = (cnt, n, a)
+    if best is None or best[0] < 12:
+        return None
+    n, a = best[1], best[2]
+    for _ in range(2):                              # refine on the inliers
+        on = pw[np.abs((pw - a) @ n) < tol]
+        a = on.mean(0)
+        _, _, vt = np.linalg.svd(on - a, full_matrices=False)
+        n = vt[2] if vt[2][2] >= 0 else -vt[2]
+    on = pw[np.abs((pw - a) @ n) < tol]
+    if len(on) < 12:
+        return None
+    return on, n, on.mean(0)
+
+
+def _min_rect(xy: np.ndarray):
+    """Minimum-area rectangle of 2-D points: (angle of its long side, (long, short) extent, centre,
+    how much of it the points fill)."""
+    c = xy.mean(0)
+    p = xy - c
+    best = None
+    for coarse in (np.radians(np.arange(0, 90, 3.0)),):
+        for a in coarse:
+            ca, sa = math.cos(a), math.sin(a)
+            r = p @ np.array([[ca, -sa], [sa, ca]])
+            area = np.ptp(r[:, 0]) * np.ptp(r[:, 1])
+            if best is None or area < best[0]:
+                best = (area, a)
+    a0 = best[1]
+    for a in a0 + np.radians(np.arange(-3, 3.01, 0.25)):
+        ca, sa = math.cos(a), math.sin(a)
+        r = p @ np.array([[ca, -sa], [sa, ca]])
+        area = np.ptp(r[:, 0]) * np.ptp(r[:, 1])
+        if area < best[0]:
+            best = (area, a)
+    a = best[1]
+    ca, sa = math.cos(a), math.sin(a)
+    r = p @ np.array([[ca, -sa], [sa, ca]])
+    lo, hi = r.min(0), r.max(0)
+    # the pixels sample the face's inside: widen by about one pixel's footprint
+    pad = 2.0 * float(np.median(np.abs(np.diff(np.sort(r[:, 0]))))) + 0.002
+    ext = hi - lo + pad
+    mid = (lo + hi) / 2
+    ctr = c + mid @ np.array([[ca, -sa], [sa, ca]]).T
+    long_first = ext[0] >= ext[1]
+    ang = a if long_first else a + math.pi / 2
+    ext = (float(max(ext)), float(min(ext)))
+    # share of points in the rectangle's corners (outside the inscribed ellipse's reach): a circle has none
+    nx_ = (r[:, 0] - mid[0]) / max((hi[0] - lo[0]) / 2, 1e-6)
+    ny_ = (r[:, 1] - mid[1]) / max((hi[1] - lo[1]) / 2, 1e-6)
+    corners = float(np.mean((np.abs(nx_) > 0.8) & (np.abs(ny_) > 0.8)))
+    return _wrap(ang, math.pi), ext, ctr, corners
+
+
+def _wrap(a: float, period: float) -> float:
+    """a into [-period/2, period/2)."""
+    if period <= 0:
+        return a
+    return (a + period / 2) % period - period / 2
+
+
+# --------------------------------------------------------------------------- tracking
+class Track:
+    """One part followed through the frames: Kalman filters for position/velocity and yaw/spin."""
+    _next = 1
+
+    def __init__(self, det: Detection, product: Product, supports: list[tuple]):
+        self.id = Track._next
+        Track._next += 1
+        self.product = product
+        self.votes: dict[str, int] = {product.key: 1}
+        self.supports = supports
+        self.x = np.r_[det.centre, 0.0, 0.0, 0.0]
+        self.P = np.diag([0.004 ** 2] * 3 + [1.5 ** 2] * 3)
+        self.t = det.t
+        self.yaw = np.array([det.yaw if det.yaw is not None else 0.0, 0.0])
+        self.Py = np.diag([0.05 ** 2, 6.0 ** 2])
+        self.n = 1
+        self.n_yaw = 1 if det.yaw is not None else 0
+        self.last_seen = det.t
+        self.flying = True
+        self.first = det.t
+        self.truth: str | None = None         # for scoring only
+
+    def supported(self, x=None) -> bool:
+        x = self.x if x is None else x
+        bottom = x[2] - self.product.size[2] / 2
+        from . import snapping
+        return abs(x[5]) < 0.3 and any(abs(bottom - z) < 0.02 and (obj is None or snapping.contains(obj, x[:2]))
+                                       for z, obj in self.supports)
+
+    def _F(self, dt: float):
+        F = np.eye(6)
+        F[:3, 3:] = np.eye(3) * dt
+        return F
+
+    def state_at(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        """Predicted (position, velocity) of the centre at time t (no filter update)."""
+        dt = t - self.t
+        p, v = self.x[:3].copy(), self.x[3:].copy()
+        if self.flying:
+            p = p + v * dt + 0.5 * np.array([0, 0, -G]) * dt * dt
+            v = v + np.array([0, 0, -G]) * dt
+            return p, v
+        v[2] = 0.0
+        return p + v * dt, v
+
+    def yaw_at(self, t: float) -> tuple[float, float]:
+        dt = t - self.t
+        return float(self.yaw[0] + self.yaw[1] * dt), float(self.yaw[1])
+
+    def predict(self, t: float) -> None:
+        dt = t - self.t
+        if dt <= 0:
+            return
+        self.flying = not self.supported()
+        F = self._F(dt)
+        p, v = self.state_at(t)
+        self.x = np.r_[p, v]
+        sa = 0.6 if self.flying else 0.4                     # unmodelled acceleration (m/s²)
+        G_ = np.r_[np.full(3, dt * dt / 2), np.full(3, dt)]
+        Q = np.diag(G_ ** 2) * sa ** 2
+        self.P = F @ self.P @ F.T + Q
+        Fy = np.array([[1, dt], [0, 1.0]])
+        self.yaw = Fy @ self.yaw
+        Qy = np.diag([dt * dt / 2, dt]) ** 2 * 3.0 ** 2      # spin changes (rad/s²)
+        self.Py = Fy @ self.Py @ Fy.T + Qy
+        self.t = t
+
+    def update(self, det: Detection, products: dict | None = None) -> None:
+        if products is not None:                     # which product: what most frames said
+            self.votes[det.product] = self.votes.get(det.product, 0) + 1
+            self.product = products[max(self.votes, key=self.votes.get)]
+            if det.face is not None:
+                det.centre = det.face - det.normal * self.product.size[2] / 2
+            if self.product.period == 0:
+                det.yaw = None
+        self.predict(det.t)
+        H = np.hstack([np.eye(3), np.zeros((3, 3))])
+        R = np.diag([0.003, 0.003, 0.004]) ** 2
+        y = det.centre - H @ self.x
+        S = H @ self.P @ H.T + R
+        K = self.P @ H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(6) - K @ H) @ self.P
+        per = self.product.period
+        if det.yaw is not None and per > 0:
+            if self.n_yaw == 0:
+                self.yaw[0] = det.yaw
+            else:
+                r = _wrap(det.yaw - self.yaw[0], per)
+                Hy = np.array([[1.0, 0.0]])
+                Sy = (Hy @ self.Py @ Hy.T).item() + math.radians(2.0) ** 2
+                Ky = (self.Py @ Hy.T / Sy).ravel()
+                self.yaw = self.yaw + Ky * r
+                self.Py = (np.eye(2) - np.outer(Ky, Hy)) @ self.Py
+            self.n_yaw += 1
+        self.n += 1
+        self.last_seen = det.t
+        self.flying = not self.supported()
+
+    @property
+    def converged(self) -> bool:
+        sp = math.sqrt(max(self.P[0, 0], self.P[1, 1], self.P[2, 2]))
+        sv = math.sqrt(max(self.P[3, 3], self.P[4, 4], self.P[5, 5]))
+        yaw_ok = self.product.period == 0 or self.n_yaw >= 4
+        return self.n >= 5 and sp < 0.006 and sv < 0.08 and yaw_ok
+
+
+class Tracker:
+    def __init__(self, products: list[Product], supports: list[tuple]):
+        self.products = {p.key: p for p in products}
+        self.supports = supports
+        self.tracks: list[Track] = []
+
+    def update(self, dets: list[Detection], t: float) -> None:
+        used = set()
+        for tr in sorted(self.tracks, key=lambda tr: -tr.n):
+            p, v = tr.state_at(dets[0].t if dets else t)
+            best, bd = None, math.inf
+            for i, d in enumerate(dets):
+                if i in used:
+                    continue
+                dist = float(np.linalg.norm(d.centre - p)) + (0.0 if d.product == tr.product.key else 0.02)
+                gate = 0.06 + 0.02 * float(np.linalg.norm(v)) + 3 * math.sqrt(tr.P[0, 0])
+                if dist < gate and dist < bd:
+                    best, bd = i, dist
+            if best is not None:
+                used.add(best)
+                tr.update(dets[best], self.products)
+        for i, d in enumerate(dets):
+            if i not in used:
+                self.tracks.append(Track(d, self.products[d.product], self.supports))
+        self.tracks = [tr for tr in self.tracks if t - tr.last_seen < 0.25]
+
+
+# --------------------------------------------------------------------------- the arm
+class Servo:
+    """Joint-space tracking controller with the arm's speed and acceleration limits."""
+
+    def __init__(self, q0, vmax):
+        self.q = np.array(q0, float)
+        self.qd = np.zeros(6)
+        self.vmax = np.asarray(vmax, float)
+        self.amax = JOINT_ACC
+
+    def update(self, q_tgt, qd_ff, dt: float) -> None:
+        err = q_tgt - self.q
+        # as fast as the target asks, but able to stop in time at the acceleration limit
+        brake = np.sqrt(2 * self.amax * 0.85 * np.abs(err))
+        v = np.clip(qd_ff + np.sign(err) * np.minimum(np.abs(err) * 30.0, brake), -self.vmax, self.vmax)
+        dv = np.clip(v - self.qd, -self.amax * dt, self.amax * dt)
+        self.qd = self.qd + dv
+        self.q = self.q + self.qd * dt
+
+
+def _min_jerk(s: float) -> tuple[float, float]:
+    s = min(max(s, 0.0), 1.0)
+    return 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5, 30 * s ** 2 - 60 * s ** 3 + 30 * s ** 4
+
+
+def _trap(x: float, f: float) -> tuple[float, float]:
+    """Trapezoidal profile on [0, 1]: position and speed at normalised time x, accelerating for a
+    fraction f of the time at each end."""
+    x = min(max(x, 0.0), 1.0)
+    vp = 1.0 / (1.0 - f)
+    if x < f:
+        return 0.5 * vp / f * x * x, vp * x / f
+    if x <= 1 - f:
+        return vp * (x - f / 2), vp
+    r = 1 - x
+    return 1.0 - 0.5 * vp / f * r * r, vp * r / f
+
+
+def _move_time(q0, q1, vmax, amax=JOINT_ACC) -> float:
+    d = np.abs(np.asarray(q1) - np.asarray(q0))
+    t = np.where(d < vmax ** 2 / amax, 2 * np.sqrt(d / amax), d / vmax + vmax / amax)
+    return float(t.max())
+
+
+def glove_frame(pos, toward, yaw: float, max_tilt: float = math.radians(45)) -> np.ndarray:
+    """Catch pose: the open jaw faces ``toward`` (back along the part's incoming velocity, like a
+    glove — at most ``max_tilt`` off vertical), turned about that axis so the fingers close as near
+    to direction ``yaw`` as the tilt allows. Straight up for a part dropping straight down."""
+    z = np.asarray(toward, float)
+    z = z / max(np.linalg.norm(z), 1e-9)
+    if z[2] < math.cos(max_tilt):                        # too far over: tip it back towards vertical
+        h = z[:2] / max(np.linalg.norm(z[:2]), 1e-9)
+        z = np.array([h[0] * math.sin(max_tilt), h[1] * math.sin(max_tilt), math.cos(max_tilt)])
+    y = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+    y = y - (y @ z) * z
+    if np.linalg.norm(y) < 1e-6:
+        y = np.cross(z, [1.0, 0.0, 0.0])
+    y /= np.linalg.norm(y)
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([np.cross(y, z), y, z])
+    T[:3, 3] = pos
+    return T
+
+
+def tool_frame(pos, yaw: float, up: bool) -> np.ndarray:
+    """Tool pose at ``pos`` pointing down (pick from above) or up (catch from below); the
+    fingers close along tool y, which points along ``yaw``."""
+    y = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+    z = np.array([0.0, 0.0, 1.0 if up else -1.0])
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([np.cross(y, z), y, z])
+    T[:3, 3] = pos
+    return T
+
+
+# --------------------------------------------------------------------------- results
+@dataclass
+class PartResult:
+    part: str
+    product: str
+    outcome: str = "not seen"       # placed | dropped | missed | out of reach | not seen | not attempted
+    why: str = ""
+    # estimate errors when the robot committed and at the grasp
+    err: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {"part": self.part, "product": self.product, "outcome": self.outcome,
+                **({"why": self.why} if self.why else {}), **({"estimate_error": self.err} if self.err else {})}
+
+
+@dataclass
+class Result:
+    seed: int
+    motion: str
+    parts: list[PartResult] = field(default_factory=list)
+    seconds: float = 0.0
+    wall: float = 0.0
+    #: tracking error statistics over every frame (vs the simulator's truth)
+    tracking: dict = field(default_factory=dict)
+
+    def counts(self) -> dict:
+        c: dict[str, int] = {}
+        for p in self.parts:
+            c[p.outcome] = c.get(p.outcome, 0) + 1
+        return c
+
+    @property
+    def placed(self) -> int:
+        return sum(p.outcome == "placed" for p in self.parts)
+
+    def to_dict(self) -> dict:
+        return {"seed": self.seed, "motion": self.motion, "placed": self.placed, "parts": len(self.parts),
+                "outcomes": self.counts(), "tracking": self.tracking, "sim_s": round(self.seconds, 1),
+                "wall_s": round(self.wall, 1), "per_part": [p.to_dict() for p in self.parts]}
+
+
+# --------------------------------------------------------------------------- the episode
+class Episode:
+    """One moving-part run: parts enter on schedule; the robot sees, tracks, intercepts, places."""
+
+    def __init__(self, sc=None, session=None, task: dict | None = None, fps: int | None = None,
+                 size=None, noise_mm: float = 1.5, latency: float = LATENCY, on_frame: Callable | None = None,
+                 seed: int | None = None):
+        from ..session import Session
+        from .cell import Cell
+        from . import planner as PL
+        from . import snapping
+        self.task = task if task is not None else sc.task
+        self.s = session if session is not None else Session(sc.cell)
+        self.eng, self.cell = self.s.engine, self.s.cell
+        self.motion = self.task["motion"]
+        self.rid = self.task["robot"]
+        self.plan_cell = Cell.from_dict(self.cell.to_dict())
+        self.kin = PL.kinematics(self.plan_cell, self.rid)
+        self.vmax = np.asarray(self.kin.model.qd_max, float)
+        self.products = [Product(p["key"], p["shape"], tuple(p["size"]), p["mass"], tuple(p["colour"]))
+                         for p in self.task["products"]]
+        self.prod = {p.key: p for p in self.products}
+        self.fps = fps or (30 if self.motion == "belt" else 60)
+        self.latency = latency
+        self.on_frame = on_frame
+        rng = np.random.default_rng([int(self.task["seed"] if seed is None else seed), 99])
+        if size is None:
+            size = (320, 240) if self.motion == "belt" else (400, 300)
+        self.percep = Perception(self.eng, self.task["camera"], self.products, size, noise_mm, rng)
+        self.gr = self.eng.gripper(self.rid)
+        self.up = self.motion != "belt"
+        tb = self.cell.get(self.task["table"])
+        self.table_top = snapping.top_z(tb)
+        # surfaces a part can come to rest on: the floor, the table, the belt (each only over its footprint)
+        supports = [(0.0, None), (self.table_top, tb)]
+        if self.task.get("conveyor"):
+            conv = self.cell.get(self.task["conveyor"])
+            self.belt_top = float(conv.params["size"][2])
+            supports.append((self.belt_top, conv))
+        self.tracker = Tracker(self.products, supports)
+        self.percep.supports = supports
+        self.launches = sorted(self.task["launches"], key=lambda l: l["t"])
+        # parts that get thrown in must never sleep: writing the state of a sleeping body is lost, and on
+        # waking MuJoCo restores a stale velocity (a can launched with a gentle spin came out tumbling)
+        m = self.eng.model
+        for l in self.launches:
+            b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, l["part"])
+            m.tree_sleep_policy[m.body_treeid[b]] = int(mujoco.mjtSleepPolicy.mjSLEEP_NEVER)
+        self.eng.wake_all()
+        self._li = 0
+        self.result = Result(int(self.task["seed"]), self.motion,
+                             [PartResult(l["part"], l["product"]) for l in self.launches])
+        self._pr = {p.part: p for p in self.result.parts}
+        self._pending: list[tuple[float, list[Detection]]] = []      # frames on their way (latency)
+        self._next_frame = 0.0
+        self._next_ctrl = 0.0
+        self.status = "starting"
+        self.frames = 0
+        self._err = {"pos_mm": [], "vel_mm_s": [], "yaw_deg": [], "spin_deg_s": []}
+        self.done_tracks: set[int] = set()
+        self.slots = self._slots(tb)
+        self._slot_i = 0
+        # the arm
+        self.q_ready = self._ready_q()
+        R0 = self.kin.forward(self.q_ready)
+        self._ready_yaw = math.atan2(R0[1, 1], R0[0, 1])
+        self.servo = Servo(self.q_ready, self.vmax)
+        self.eng.set_robot_joints(self.rid, self.q_ready, np.zeros(6))
+        self.q_ik = self.q_ready.copy()
+        self._target = None                 # callable t -> (q or T, kind, twist)
+        self._fingers = self.eng._grip[self.rid]["fingers"]
+        self._finger_tgt = self.gr.stroke / 2
+        self._finger_cmd = self.gr.stroke / 2
+        self.eng.open_gripper(self.rid, snap=True)
+        self._behaviour = self._behave()
+        self._wait_until: Callable[[], bool] | None = None
+        self._beam: tuple[float, Callable] | None = None    # catch: (armed from, what to do when it breaks)
+        mujoco.mj_forward(self.eng.model, self.eng.data)
+        self.percep.record_background(hide=[])
+        self.commit_log: list[dict] = []
+
+    # ---- set-up helpers
+    def _slots(self, tb) -> list[np.ndarray]:
+        """Places on the table, a grid near the robot's side."""
+        T = P.object_frame(tb)
+        out = []
+        # 200 mm apart: room for the jaw (it only opens 25 mm past a part to let go) between parts standing there
+        for j in range(4):
+            for i in range(6):
+                p = T @ np.array([-0.5 + i * 0.2, -0.3 + j * 0.2, 0.0, 1.0])
+                out.append(p[:3])
+        # only spots the arm can really put a part on (hand down, from above and on the table) ...
+        from . import planner as PL
+        ok = []
+        for p in out:
+            good = True
+            for dz in (0.08, 0.35):
+                Tt = tool_frame([p[0], p[1], self.table_top + dz], float(tb.pose.rpy[2]) + math.pi / 2, up=False)
+                if PL.reach_check(self.plan_cell, self.rid, Tt).level == "bad":
+                    good = False
+                    break
+            if good:
+                ok.append(p)
+        # ... filled farthest first (like palletizing): parts already standing are then beyond the hand, never
+        # under the arm reaching for the next spot — nearest first, the upper arm swept them over
+        ok.sort(key=lambda p: -float(np.linalg.norm(p[:2])))
+        return ok or out
+
+    def _ready_pose(self) -> np.ndarray:
+        c = np.array(self.task["zone"]["centre"], float)
+        if self.motion == "belt":
+            return tool_frame([c[0], -0.25, self.belt_top + 0.25], math.pi / 2, up=False)
+        # where a catch starts: above the catch height, since the arm moves down with the part
+        # the jaw ready across the usual line of flight (throws come in along x: close along y), so a
+        # catch rarely needs a big turn of the wrist
+        return tool_frame(c + [0.0, 0.0, READY_RISE], math.pi / 2 if self.motion == "throw" else 0.0, up=True)
+
+    def _ready_q(self) -> np.ndarray:
+        from . import planner as PL
+        from .library import ROBOTS
+        entry = ROBOTS[self.cell.get(self.rid).params["model"]]
+        home = np.array(entry.home, float)
+        q = PL.solve(self.kin, self._ready_pose(), home, home)
+        if q is None:
+            raise ValueError("The robot can't reach its ready pose over the work zone")
+        return q
+
+    # ---- IK of a moving target
+    def _ik(self, T: np.ndarray) -> np.ndarray | None:
+        from . import planner as PL
+        res = self.kin.inverse(PL._pose_vec(T), q_init=self.q_ik, max_iter=40)
+        if not res.success:
+            return None
+        q = PL._unwrap(res.q, self.q_ik, self.kin)
+        if not self.kin.in_limits(q):
+            return None
+        return q
+
+    def _solve(self, T: np.ndarray, prefer=None, fast: bool = False) -> np.ndarray | None:
+        """Joints for pose T on the arm's current branch: a warm-started IK from where the arm is
+        (fast — the intercept search calls this many times), the full multi-seed solver if that fails."""
+        from . import planner as PL
+        prefer = self.servo.q if prefer is None else np.asarray(prefer, float)
+        res = self.kin.inverse(PL._pose_vec(T), q_init=prefer, max_iter=25)
+        if res.success:
+            q = PL._unwrap(res.q, prefer, self.kin)
+            if self.kin.in_limits(q) and PL._back_reach(q) <= 0:
+                return q
+        if fast:
+            return None
+        return PL.solve(self.kin, T, prefer, self.q_ready, max_iter=60)
+
+    # ---- time
+    def advance(self, seconds: float):
+        eng = self.eng
+        end = eng.time + seconds
+        while eng.time < end - 1e-9:
+            nxt = min(end, eng.time + CHUNK)
+            dt = max(nxt - eng.time, eng.model.opt.timestep)
+            eng.step(dt, control=self._control)
+            self._recheck()
+            yield dt
+
+    def _control(self, eng) -> None:
+        """Before every physics step: feed parts, take camera frames, run the behaviour, drive the arm."""
+        t = eng.time
+        while self._li < len(self.launches) and self.launches[self._li]["t"] <= t:
+            self._launch(self.launches[self._li])
+            self._li += 1
+        if t >= self._next_frame - 1e-9:
+            self._next_frame += 1.0 / self.fps
+            dets = self.percep.frame()
+            self._pending.append((t + self.latency, dets, t))
+            self.frames += 1
+            if self.on_frame is not None:
+                self.on_frame(self)
+        while self._pending and self._pending[0][0] <= t + 1e-9:
+            _, dets, tf = self._pending.pop(0)
+            self.tracker.update(dets, tf)
+            self._score(tf)
+        if t >= self._next_ctrl - 1e-9:
+            self._next_ctrl += CTRL_DT
+            self._tick(t)
+        dt = eng.model.opt.timestep
+        self.servo.update(self.q_ik, self._qd_ff, dt)
+        eng.set_robot_joints(self.rid, self.servo.q, self.servo.qd)
+        if self._beam is not None and t >= self._beam[0] and self._beam_broken():
+            self._beam[1]()
+        # fingers: a fast pneumatic jaw, not instantaneous
+        step = FINGER_SPEED * dt
+        self._finger_cmd += float(np.clip(self._finger_tgt - self._finger_cmd, -step, step))
+        if len(self._fingers):
+            eng.data.ctrl[self._fingers] = self._finger_cmd
+
+    def _launch(self, l: dict) -> None:
+        eng = self.eng
+        m, d = eng.model, eng.data
+        eng.wake_all()
+        b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, l["part"])
+        j = m.body_jntadr[b]
+        qa, da = m.jnt_qposadr[j], m.jnt_dofadr[j]
+        d.qpos[qa:qa + 3] = l["pos"]
+        d.qpos[qa + 3:qa + 7] = l["quat"]
+        d.qvel[da:da + 3] = l["vel"]
+        R = np.zeros(9)
+        mujoco.mju_quat2Mat(R, np.array(l["quat"]))
+        d.qvel[da + 3:da + 6] = R.reshape(3, 3).T @ np.array(l["spin"])   # free joint: body-frame angular velocity
+        eng.wake_all()
+        self._pr[l["part"]].outcome = "not attempted"
+
+    # ---- truth (scoring only)
+    def truth(self, pid: str) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """True (centre, velocity, yaw, spin about z) of a part."""
+        eng = self.eng
+        m, d = eng.model, eng.data
+        b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, pid)
+        R = d.xmat[b].reshape(3, 3)
+        h = float(eng.part_obj(pid).params["size"][2])
+        c = d.xpos[b] + R @ [0, 0, h / 2]
+        j = m.body_jntadr[b]
+        da = m.jnt_dofadr[j]
+        w = R @ d.qvel[da + 3:da + 6]
+        v = d.qvel[da:da + 3] + np.cross(w, R @ [0, 0, h / 2])
+        return c, v.copy(), math.atan2(R[1, 0], R[0, 0]), float(w[2])
+
+    def _set(self, pid: str | None, outcome: str, why: str = "") -> None:
+        """Record a part's outcome. Final outcomes (placed / dropped / missed / out of reach) stick."""
+        if not pid:
+            return
+        r = self._pr[pid]
+        if (r.outcome in ("placed", "dropped", "missed", "out of reach") and outcome != r.outcome
+                and outcome != "placed"):           # a later pick that puts it on the table still counts
+            return
+        r.outcome, r.why = outcome, why
+
+    def _recheck(self) -> None:
+        """A placed part that no longer stands upright on the table isn't placed (checked as the run goes, so
+        the live count stays true, and once more at the end)."""
+        from . import snapping
+        tb = self.cell.get(self.task["table"])
+        m, d = self.eng.model, self.eng.data
+        for p in self.result.parts:
+            if p.outcome != "placed" or p.part in self.eng.gripped(self.rid):
+                continue
+            c, _, _, _ = self.truth(p.part)
+            b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, p.part)
+            upright = abs(d.xmat[b].reshape(3, 3)[2, 2]) > 0.95
+            h = float(self.eng.part_obj(p.part).params["size"][2])
+            if not (upright and snapping.contains(tb, c[:2]) and abs(c[2] - (self.table_top + h / 2)) < 0.02):
+                p.outcome, p.why = "dropped", "knocked over after it was placed"
+
+    def _launched(self) -> list[str]:
+        return [l["part"] for l in self.launches[:self._li]]
+
+    def _match(self, tr: Track) -> str | None:
+        p, _ = tr.state_at(self.eng.time)
+        best, bd = None, 0.08
+        for pid in self._launched():
+            c = self.truth(pid)[0]
+            dd = float(np.linalg.norm(c - p))
+            if dd < bd:
+                best, bd = pid, dd
+        return best
+
+    def _errors(self, tr: Track, pid: str) -> dict:
+        t = self.eng.time
+        c, v, yaw, w = self.truth(pid)
+        p, ve = tr.state_at(t)
+        out = {"pos_mm": round(float(np.linalg.norm(p - c)) * 1000, 1),
+               "vel_mm_s": round(float(np.linalg.norm(ve - v)) * 1000, 1)}
+        per = tr.product.period
+        if per > 0:
+            ye, we = tr.yaw_at(t)
+            out["yaw_deg"] = round(abs(math.degrees(_wrap(ye - yaw, per))), 2)
+            out["spin_deg_s"] = round(abs(math.degrees(we - w)), 1)
+        return out
+
+    def _score(self, tf: float) -> None:
+        """Estimate errors (vs the simulator's truth) for parts in play: in flight for a catch, riding
+        the belt for a belt pick. Parts lying where they fell, or already in the jaw, don't count."""
+        for tr in self.tracker.tracks:
+            if tr.n < 5 or tr.id in self.done_tracks:
+                continue
+            if (self.motion == "belt") == tr.flying:
+                continue
+            if self.motion != "belt" and tr.state_at(tf)[0][2] < self.task["zone"]["centre"][2] - 0.15:
+                continue                       # below the catch zone: it hit something, or is about to
+            pid = self._match(tr)
+            if pid is None or pid in self.eng.gripped(self.rid):
+                continue
+            tr.truth = pid
+            e = self._errors(tr, pid)
+            for k, v in e.items():
+                self._err[k].append(v)
+
+    # ---- the behaviour: a generator of targets, advanced every control tick
+    def _tick(self, t: float) -> None:
+        if self._wait_until is not None and not self._wait_until():
+            self._apply_target(t)
+            return
+        self._wait_until = None
+        try:
+            nxt = next(self._behaviour)
+        except StopIteration:
+            nxt = None
+        if nxt is not None:
+            self._target, self._wait_until = nxt
+        self._apply_target(t)
+
+    _qd_ff = np.zeros(6)
+
+    def _apply_target(self, t: float) -> None:
+        if self._target is None:
+            return
+        kind, val, vel = self._target(t)
+        if kind == "q":
+            self.q_ik = np.asarray(val, float)
+            self._qd_ff = np.asarray(vel, float) if vel is not None else np.zeros(6)
+            return
+        q = self._ik(val)
+        if q is None:
+            return                       # keep the last good target (the servo holds)
+        self.q_ik = q
+        if vel is not None:
+            J = self.kin.jacobian(q)
+            self._qd_ff = np.clip(np.linalg.lstsq(J, vel, rcond=1e-3)[0], -self.vmax, self.vmax)
+        else:
+            self._qd_ff = np.zeros(6)
+
+    # primitives -------------------------------------------------------------
+    def _joint_move(self, q1, speed: float = 0.8):
+        """A synchronised joint move with a trapezoidal speed profile, like a UR movej: the slowest
+        joint sets the time, every joint starts and stops together."""
+        q0 = self.servo.q.copy()
+        q1 = np.asarray(q1, float)
+        d = np.abs(q1 - q0)
+        v, a = self.vmax * speed, JOINT_ACC * speed
+        k = int(np.argmax(np.where(d < v ** 2 / a, 2 * np.sqrt(d / a), d / v + v / a)))
+        if d[k] < 1e-6:
+            dur, f = 0.05, 0.5
+        elif d[k] < v[k] ** 2 / a[k]:
+            dur, f = 2 * math.sqrt(d[k] / a[k]), 0.5
+        else:
+            dur = d[k] / v[k] + v[k] / a[k]
+            f = (v[k] / a[k]) / dur
+        dur = max(dur, 0.1)
+        t0 = self.eng.time
+
+        def tgt(t):
+            s_, ds = _trap((t - t0) / dur, f)
+            return "q", q0 + (q1 - q0) * s_, (q1 - q0) * ds / dur
+        self.q_ik = self.servo.q.copy()
+        return tgt, (lambda: self.eng.time >= t0 + dur and np.abs(self.servo.q - q1).max() < 0.01)
+
+    def _line(self, T0, T1, dur: float):
+        t0 = self.eng.time
+        from scipy.spatial.transform import Rotation as Rot, Slerp
+        sl = Slerp([0, 1], Rot.from_matrix([T0[:3, :3], T1[:3, :3]]))
+        rv = (Rot.from_matrix(T1[:3, :3]) * Rot.from_matrix(T0[:3, :3]).inv()).as_rotvec()
+
+        def tgt(t):
+            s, ds = _min_jerk((t - t0) / dur)
+            T = np.eye(4)
+            T[:3, :3] = sl([s]).as_matrix()[0]
+            T[:3, 3] = T0[:3, 3] + (T1[:3, 3] - T0[:3, 3]) * s
+            return "T", T, np.r_[(T1[:3, 3] - T0[:3, 3]) * ds / dur, rv * ds / dur]
+        return tgt, (lambda: self.eng.time >= t0 + dur)
+
+    def _hold(self, seconds: float):
+        q = self.servo.q.copy()
+        t0 = self.eng.time
+        return (lambda t: ("q", q, None)), (lambda: self.eng.time >= t0 + seconds)
+
+    def _tcp(self) -> np.ndarray:
+        return self.kin.forward(self.servo.q)
+
+    def _beam_broken(self) -> bool:
+        """The jaw's through-beam sensor: a light beam across the jaw at the TCP, between the pads.
+        Broken = something that isn't the robot is between the fingers (a real catch gripper has one)."""
+        from . import parts
+        m, d = self.eng.model, self.eng.data
+        p, R = self.eng.tcp_pose(self.rid)
+        half = max(float(self._finger_cmd) - 0.008, 0.005)
+        start = p - R[:, 1] * half
+        gid = np.array([-1], np.int32)
+        dist = mujoco.mj_ray(m, d, start, R[:, 1] * (2 * half), None, 1, -1, gid)
+        if dist < 0 or dist > 1.0 or gid[0] < 0:
+            return False
+        oid = self.eng.object_of_geom(int(gid[0]))
+        obj = self.eng.part_obj(oid) if oid else None
+        return obj is not None and parts.is_part(obj)
+
+    def _close(self, width: float) -> None:
+        """Close the jaw (contact physics decides whether it holds)."""
+        g = self.gr
+        # the part between the fingers, for the engine's hold watch (which part it is doesn't steer anything)
+        p = self._tcp()[:3, 3]
+        near = [(float(np.linalg.norm(self.truth(pid)[0] - p)), pid) for pid in self._launched()]
+        near = [n for n in near if n[0] < 0.12]
+        self.eng.grip(self.rid, min(near)[1] if near else None)
+        self._finger_cmd = self._finger_tgt                      # start from where the fingers are
+        self._finger_tgt = max(0.0, width / 2 - 0.004)          # squeeze past the part: force-limited
+
+    def _open(self, width: float | None = None) -> None:
+        """Open the jaw — fully, or to ``width`` (letting go of a part without the fingers swinging out
+        into whatever stands next to it)."""
+        self.eng.release(self.rid)
+        self._finger_cmd = self._finger_tgt
+        self._finger_tgt = self.gr.stroke / 2 if width is None else min(self.gr.stroke / 2, width / 2)
+
+    # choosing a part --------------------------------------------------------
+    def _candidates(self) -> list[Track]:
+        out = []
+        now = self.eng.time
+        for tr in self.tracker.tracks:
+            if tr.id in self.done_tracks or not tr.converged:
+                continue
+            if tr.product.grip_width > self.gr.stroke - 0.02:
+                continue
+            p, v = tr.state_at(now)
+            if np.linalg.norm(p - self._tcp()[:3, 3]) < 0.15:
+                continue                              # the part in the jaw (or just let go of)
+            if self.motion == "belt":
+                if tr.flying:
+                    continue
+            elif not tr.flying:
+                continue
+            out.append(tr)
+        if self.motion == "belt":                     # the one furthest downstream first
+            out.sort(key=lambda tr: -tr.state_at(now)[0][1])
+        else:
+            out.sort(key=lambda tr: tr.first)
+        return out
+
+    def _grip_yaw(self, tr: Track, t: float, current: float) -> float:
+        """Jaw direction (tool y) at time t: across the part's short side, the nearest of the
+        symmetric choices to where the jaw points now."""
+        if tr.product.period == 0:
+            return current
+        ye, _ = tr.yaw_at(t)
+        base = ye + math.pi / 2                      # across the long side = along the short one
+        # catching: a box whose long side fits the open jaw may be closed on either way round — the wrist
+        # then never turns more than 45° (a 90° turn of a UR10e wrist takes longer than a drop)
+        sym = math.pi / 2 if self.up and tr.product.size[0] <= self.gr.stroke - 0.035 else math.pi
+        return current + _wrap(base - current, sym)
+
+    def _catch_frame(self, pr: Product, pos, v, yaw: float, part_yaw: float) -> np.ndarray:
+        """The glove pose for a catch, checked against the part's width across the open jaw.
+        A cylinder is caught with the jaw closing across its line of flight (the tilt then never widens
+        it across the jaw); a box keeps the jaw across its short side, and the glove tilts less until the
+        upright box, seen along the jaw, fits the opening with room to spare."""
+        v = np.asarray(v, float)
+        if pr.shape == "cylinder":
+            vh = v[:2]
+            if np.linalg.norm(vh) > 0.2:
+                yaw = yaw + _wrap(math.atan2(vh[0], -vh[1]) - yaw, math.pi)
+            return glove_frame(pos, -v, yaw)
+        L, W, H = pr.size
+        ax = np.array([math.cos(part_yaw), math.sin(part_yaw), 0.0])
+        ay = np.array([-ax[1], ax[0], 0.0])
+        tilt = math.acos(min(1.0, max(-1.0, float(-v[2] / max(np.linalg.norm(v), 1e-9)))))
+        for f in (1.0, 0.66, 0.33, 0.0):
+            T = glove_frame(pos, -v, yaw, max_tilt=min(math.radians(45), tilt) * f + 1e-6)
+            y = T[:3, 1]
+            across = L * abs(ax @ y) + W * abs(ay @ y) + H * abs(y[2])
+            if across <= self.gr.stroke - 0.035:
+                return T
+        return T
+
+    def _tool_yaw_now(self) -> float:
+        T = self._tcp()
+        return math.atan2(T[1, 1], T[0, 1])
+
+    # -------------------------------------------------------------------------
+    def _behave(self):
+        yield self._joint_move(self.q_ready, 0.6)
+        while True:
+            self.status = "Watching"
+            yield self._hold(0.0)
+            if self._li >= len(self.launches):
+                open_ = [p for p in self.result.parts if p.outcome in ("not seen", "not attempted")]
+                if not open_ or self.eng.time > self.launches[-1]["t"] + self._tail():
+                    self.status = "Done"
+                    return
+            cands = self._candidates()
+            if not cands:
+                continue
+            n_done = len(self.done_tracks)
+            for tr in cands:
+                if self.motion == "belt":
+                    yield from self._pick_from_belt(tr)
+                else:
+                    yield from self._catch(tr)
+                if len(self.done_tracks) != n_done:
+                    break
+            else:
+                yield self._hold(0.1)             # nothing to do yet: look again in a moment
+
+    # ---- belt: conveyor tracking from above
+    def _pick_from_belt(self, tr: Track):
+        now = self.eng.time
+        pr = tr.product
+        hover = 0.12
+        grasp_dz = pr.size[2] / 2 - min(self.gr.grip_depth, pr.size[2] * 0.45)   # TCP above the centre
+        yaw0 = self._tool_yaw_now()
+        # earliest time the arm can be above it (and still inside reach)
+        t_i, q_i = None, None
+        p_now, v_now = tr.state_at(now)
+        vy = max(float(v_now[1]), 1e-3)
+        lo, hi = PICK_WINDOW
+        if p_now[1] > hi:                         # already past: gone
+            self.done_tracks.add(tr.id)
+            pid = self._match(tr)
+            self._set(pid, "out of reach", "it left the pick window before the arm was free")
+            return
+        dt0 = max(0.35, (lo - p_now[1]) / vy)
+        for dt in np.arange(dt0, (hi - p_now[1]) / vy, 0.15):
+            p, _ = tr.state_at(now + dt)
+            T = tool_frame(p + [0, 0, grasp_dz + hover], self._grip_yaw(tr, now + dt, yaw0), up=False)
+            q = self._solve(T, fast=True)
+            if q is None:
+                continue
+            if _move_time(self.servo.q, q, self.vmax * 0.9) * 1.1 + 0.1 < dt:
+                t_i, q_i = now + dt, q
+                break
+        if t_i is None:
+            return                                # try again at the next tick (it may still come into reach)
+        if t_i - now > 2.0:
+            return                                # too early to commit: keep watching, the fix gets better
+        self.done_tracks.add(tr.id)
+        pid = self._match(tr)
+        self.status = f"Tracking the {pr.key}"
+        if pid:
+            self._pr[pid].err = {"at_commit": self._errors(tr, pid)}
+        self.q_ik = self.servo.q.copy()
+        yield self._joint_move(q_i, 0.9)
+        # arrived early: wait over the spot, then pick the part up as it comes by
+        yield self._hold(max(0.0, t_i - self.eng.time - 0.25))
+
+        def follow(dz_fn, t0):
+            def tgt(t):
+                p, v = tr.state_at(t)
+                dz, vz = dz_fn(t - t0)
+                yaw = self._grip_yaw(tr, t, yaw_lock[0])
+                yaw_lock[0] = yaw
+                _, w = tr.yaw_at(t)
+                T = tool_frame(p + [0, 0, grasp_dz + dz], yaw, up=False)
+                return "T", T, np.r_[v[0], v[1], vz, 0, 0, w if pr.period else 0.0]
+            return tgt
+        yaw_lock = [self._tool_yaw_now()]
+        # sync: ride above it, then come down with it
+        t0 = self.eng.time
+        yield follow(lambda s: (hover, 0.0), t0), (lambda: self.eng.time >= t0 + 0.25)
+        t0 = self.eng.time
+        down = 0.35
+
+        def descend(s):
+            k, dk = _min_jerk(s / down)
+            return hover * (1 - k), -hover * dk / down
+        yield follow(descend, t0), (lambda: self.eng.time >= t0 + down)
+        if pid:
+            self._pr[pid].err["at_grasp"] = self._errors(tr, pid)
+        self._close(pr.grip_width)
+        t0 = self.eng.time
+        yield follow(lambda s: (0.0, 0.0), t0), (lambda: self.eng.time >= t0 + 0.12)
+        t0 = self.eng.time
+        lift = 0.3
+
+        def up(s):
+            k, dk = _min_jerk(s / lift)
+            return 0.15 * k, 0.15 * dk / lift
+        yield follow(up, t0), (lambda: self.eng.time >= t0 + lift)
+        yield from self._place(pid, pr)
+
+    # ---- in the air: catch from below
+    def _catch(self, tr: Track):
+        pr = tr.product
+        now = self.eng.time
+        zc = self.task["zone"]["centre"][2]
+        yaw0 = self._tool_yaw_now()
+
+        def descending_time(z_level: float) -> float | None:
+            p, v = tr.state_at(now)
+            # p_z + v_z s - g s²/2 = z  → the later root
+            a, b, c = -G / 2, v[2], p[2] - z_level
+            disc = b * b - 4 * a * c
+            if disc < 0:
+                return None
+            s = (-b - math.sqrt(disc)) / (2 * a)
+            return now + s if s > 0.05 else None
+
+        def wait_pose(t_c: float, yaw: float):
+            p, v = tr.state_at(t_c)
+            pre = p - K_MATCH * v * TAU / 2
+            return self._catch_frame(pr, pre, v, yaw, tr.yaw_at(t_c)[0]), p, v
+
+        plan = None
+        # the softest catch the arm has time for: a long ride-along, a short one, or none (the palm takes it)
+        for K_MATCH, TAU, TAU2 in CATCH_PROFILES:
+            for dz in (0.2, 0.14, 0.08, 0.02, -0.04, -0.1, -0.17, -0.24):   # as high as it can make it: slower impact
+                t_c = descending_time(zc + dz)
+                if t_c is None:
+                    continue
+                yaw = self._grip_yaw(tr, t_c, yaw0)
+                T, p, v = wait_pose(t_c, yaw)
+                # seed from the ready pose (after a place the arm may still be turned tool-down), with the last
+                # wrist joint already turned to the jaw's new direction (a tool facing up turns about wrist 3)
+                q = None
+                for sgn in (1.0, -1.0):
+                    seed = self.q_ready.copy()
+                    seed[5] += sgn * _wrap(yaw - self._ready_yaw, 2 * math.pi)
+                    q = self._solve(T, prefer=seed, fast=True)
+                    if q is not None:
+                        break
+                if q is None:
+                    continue
+                # the arm must be in place when the ride-along starts; the last wrist joint (the jaw's turn) only
+                # by the catch — it keeps turning while the arm moves with the part
+                need_arm = _move_time(self.servo.q[:5], q[:5], self.vmax[:5], JOINT_ACC[:5]) * 1.05
+                need_jaw = _move_time(self.servo.q[5:], q[5:], self.vmax[5:], JOINT_ACC[5:]) * 1.05
+                if need_arm < (t_c - TAU) - now - 0.02 and need_jaw < t_c - now - 0.03:
+                    plan = [t_c, q, yaw]
+                    break
+            if plan is not None:
+                break
+        if plan is None:
+            # no catch in time yet: look again next frame — give up once it is below the lowest catch height
+            if tr.state_at(now)[0][2] > zc - 0.26:
+                return
+            self.done_tracks.add(tr.id)
+            pid = self._match(tr)
+            self._set(pid, "out of reach", "the arm can't get under its path in time")
+            return
+        self.done_tracks.add(tr.id)
+        pid = self._match(tr)
+        t_c, q_w, yaw = plan
+        if pid:
+            self._pr[pid].err = {"at_commit": self._errors(tr, pid)}
+        self.status = f"Catching the {pr.key}"
+        self.commit_log.append({"t": round(now, 3), "t_catch": round(t_c, 3), "part": pid})
+        # go under the path (re-aimed at every new frame: the target is the latest prediction)
+        yaw_ref = [yaw]
+
+        def under(t):
+            yw = self._grip_yaw(tr, t_c, yaw_ref[0])
+            yaw_ref[0] = yw
+            T, _, _ = wait_pose(t_c, yw)
+            return "T", T, None
+        self.q_ik = q_w
+        yield under, (lambda: self.eng.time >= t_c - TAU)
+        # move with it: accelerate down its path, close as it arrives, then slow down
+        T_w, p_c, v_c = wait_pose(t_c, yaw_ref[0])
+        t_s = self.eng.time
+        closed = [False]
+        close_at = t_c - 0.5 * (self.gr.stroke - pr.grip_width) / 2 / FINGER_SPEED - 0.01
+
+        def match(t):
+            s = t - t_s
+            if s <= TAU:
+                pos = T_w[:3, 3] + K_MATCH * v_c * s * s / (2 * TAU)
+                vel = K_MATCH * v_c * s / TAU
+            else:
+                r = min(s - TAU, TAU2)
+                pos = p_c + K_MATCH * v_c * (r - r * r / (2 * TAU2))
+                vel = K_MATCH * v_c * (1 - r / TAU2)
+            _, w = tr.yaw_at(min(t, t_c))
+            # the jaw aims for the part's yaw at the catch (a spinning part can turn faster than the wrist)
+            T = self._catch_frame(pr, pos, v_c, yaw_ref[0], tr.yaw_at(t_c)[0])
+            if not closed[0] and t >= close_at + 0.06:      # the beam never broke: close anyway
+                fire()
+            return "T", T, np.r_[vel, 0.0, 0.0, 0.0]
+
+        def fire():
+            if closed[0]:
+                return
+            closed[0] = True
+            self._beam = None
+            if pid:
+                self._pr[pid].err["at_grasp"] = self._errors(tr, pid)
+            self._close(pr.grip_width)
+        # the jaw's through-beam: armed shortly before the part is due, closes the jaw the moment it breaks
+        self._beam = (close_at - 0.12, fire)
+        yield match, (lambda: self.eng.time >= t_s + TAU + TAU2)
+        yield self._hold(0.15)
+        yield from self._place(pid, pr)
+
+    # ---- put it down squared on the table
+    def _place(self, pid: str | None, pr: Product):
+        held = self.eng.gripped(self.rid)
+        if not held:
+            if pid:
+                dr = [d for d in self.eng.drops if d[2] == pid]
+                self._set(pid, "missed", dr[-1][3] if dr else "it never ended up in the jaw")
+            self._open()
+            self.status = "Missed - back to ready"
+            yield self._joint_move(self.q_ready, 1.0)
+            return
+        pid = held[0]
+        self.status = "Placing"
+        slot = self.slots[self._slot_i % len(self.slots)]
+        self._slot_i += 1
+        tb = self.cell.get(self.task["table"])
+        yaw_tb = float(tb.pose.rpy[2])
+        T_now = self._tcp()
+        # where the part sits in the jaw, along the tool axis (+ = further out than the TCP), from the
+        # gripper's geometry as a real cell knows it — not from the simulator: caught parts rest on the palm,
+        # parts picked from above are held grip_depth below their top
+        h = pr.size[2]
+        if self.up:
+            c_off = -(self.gr.pad[1] / 2 + 0.012) + h / 2
+        else:
+            c_off = h / 2 - min(self.gr.grip_depth, h * 0.45)
+        # tool pointing down: the part's bottom is (c_off + h/2) below the TCP; set it down 4 mm above the table
+        z_place = self.table_top + 0.004 + h / 2 + c_off
+        # ...but the fingertips mustn't touch the table (the catch gripper's reach past its TCP; a part held
+        # higher than that is let go from a few cm, standing still)
+        tip = self.gr.pad[1] / 2 + 0.01 if self.gr.look == "catch" else 0.015
+        z_place = max(z_place, self.table_top + (0.018 if self.gr.look == "catch" else 0.006) + tip)
+        # the jaw closes across the short side: put the part's long side along the table's
+        jaw = self._tool_yaw_now()
+        want = yaw_tb + math.pi / 2 if pr.period else jaw
+        if pr.period:
+            # which way round is it held? the finger opening says (a real jaw reports its position)
+            gap = float(self.eng.data.qpos[self.eng._grip[self.rid]["finger_q"]].sum())
+            if abs(gap - pr.size[0]) + 0.005 < abs(gap - pr.size[1]):
+                want = yaw_tb                         # closed across its long side
+        # the jaw may hold the part either way round (and a square part at 90° too): any of those squares it
+        step_ = math.pi / 2 if pr.period and pr.period < math.pi - 1e-6 else math.pi
+        base = jaw + _wrap(want - jaw, step_)
+        q_a, yaw, above = None, base, None
+        for tries in range(3):                        # a spot it can't reach from here: the next one
+            for k in (0, 1, -1, 2):
+                yaw = base + k * step_
+                above = tool_frame([slot[0], slot[1], z_place + (0.22 if self.up else 0.15)], yaw, up=False)
+                q_a = self._solve(above)
+                if q_a is not None:
+                    break
+            if q_a is not None:
+                break
+            slot = self.slots[self._slot_i % len(self.slots)]
+            self._slot_i += 1
+        if q_a is None:
+            self._set(pid, "dropped", "couldn't reach the place on the table")
+            self._open()
+            yield self._joint_move(self.q_ready, 1.0)
+            return
+        if self.up:
+            # caught facing up — braking after the catch may have taken the hand below the table top: rise
+            # straight up well clear of the table first, then turn over on the way (a joint move from down
+            # there sweeps the part through the table's edge and rips it out of the jaw)
+            lift = T_now.copy()
+            lift[2, 3] = max(T_now[2, 3] + 0.08, self.table_top + 0.40)
+            yield self._line(T_now, lift, max(0.25, (lift[2, 3] - T_now[2, 3]) / 0.7))
+        # a caught part is held only by the squeeze: turn it over more gently than a part picked from above
+        yield self._joint_move(q_a, 0.6 if self.up else 0.9)
+        down = tool_frame([slot[0], slot[1], z_place], yaw, up=False)
+        yield self._line(self._tcp(), down, 0.45)
+        still = self.eng.gripped(self.rid)
+        gap = float(self.eng.data.qpos[self.eng._grip[self.rid]["finger_q"]].sum())
+        self._open(gap + 0.025)                       # just clear of the part
+        yield self._hold(0.15)
+        yield self._line(self._tcp(), above, 0.3)
+        if self.up:
+            # the way back turns the hand over again: do it well above the table, or the wrist sweeps
+            # across the table top and knocks over what is standing there
+            high = above.copy()
+            high[2, 3] = max(above[2, 3], self.table_top + 0.45)
+            yield self._line(above, high, max(0.2, (high[2, 3] - above[2, 3]) / 0.7))
+        self._open()                                  # wide open again for the next one
+        yield self._hold(0.2)
+        # judged by where the part ends up: standing on the table near its spot
+        from . import snapping
+        r = self._pr[pid]
+        c, _, yw, _ = self.truth(pid)
+        bb = mujoco.mj_name2id(self.eng.model, mujoco.mjtObj.mjOBJ_BODY, pid)
+        on_table = (abs(self.eng.data.xmat[bb].reshape(3, 3)[2, 2]) > 0.95          # standing, not on its side
+                    and abs(c[2] - (self.table_top + pr.size[2] / 2)) < 0.02
+                    and snapping.contains(self.cell.get(self.task["table"]), c[:2])
+                    and float(np.linalg.norm(c[:2] - slot[:2])) < 0.08)
+        if on_table:
+            self._set(pid, "placed")
+            r.why = ""
+            r.err["placed_off_square_deg"] = round(abs(math.degrees(_wrap(yw - yaw_tb, pr.period))) if pr.period else 0.0, 1)
+        elif not still:
+            self._set(pid, "dropped", "slipped out on the way to the table")
+        else:
+            self._set(pid, "dropped", "it didn't end up standing on the table")
+        self.status = "Back to ready"
+        if self.up:
+            # move away from the table still facing down, and turn over above the catch zone (nothing stands
+            # there): turning over above the table dipped the hand into what had just been put down
+            Tr = self.kin.forward(self.q_ready)
+            T_via = tool_frame([Tr[0, 3], Tr[1, 3], max(Tr[2, 3], self.table_top + 0.45)], self._tool_yaw_now(),
+                               up=False)
+            q_via = self._solve(T_via)
+            if q_via is not None:
+                yield self._joint_move(q_via, 1.0)
+        yield self._joint_move(self.q_ready, 1.0)
+
+    def _tail(self) -> float:
+        """How long after the last part enters it can still be in play."""
+        if self.motion == "belt":
+            return 3.5 / max(float(self.task.get("belt_speed", 0.2)), 0.05) + 2.0
+        return 4.0
+
+    # ---- the loop
+    def steps(self, max_s: float | None = None):
+        t_wall = time.perf_counter()
+        if max_s is None:
+            max_s = (self.launches[-1]["t"] if self.launches else 0.0) + self._tail() + 10.0
+        while self.eng.time < max_s and self.status != "Done":
+            yield from self.advance(CHUNK)
+        res = self.result
+        self._recheck()                               # what counts is where the parts are at the end
+        for p in res.parts:
+            if p.outcome == "not attempted":
+                p.why = p.why or "the robot was busy or never got a good fix on it"
+        res.tracking = {k: {"median": round(float(np.median(v)), 2), "p95": round(float(np.percentile(v, 95)), 2),
+                            "n": len(v)} for k, v in self._err.items() if v}
+        res.seconds = self.eng.time
+        res.wall = time.perf_counter() - t_wall
+        return res
+
+    def run(self, max_s: float | None = None) -> Result:
+        gen = self.steps(max_s)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as e:
+                return e.value
+
+
+def run(seed: int = 0, motion: str | None = None, count: int | None = None, **kw) -> Result:
+    """Build a scene and run it headless."""
+    sc = build(seed, motion, count)
+    return Episode(sc, **kw).run()
+
+
+# --------------------------------------------------------------------------- the card in any cell
+def _card_robot(cell, step: dict) -> str | None:
+    for rid, prog in cell.programs.items():
+        if any(st.get("id") == step.get("id") for st in prog.get("steps", [])):
+            return rid
+    return next((r.id for r in cell.robots()), None)
+
+
+def task_from_cell(cell, rid: str | None, step: dict) -> dict:
+    """What a moving-parts card works on in this cell (raises ValueError with a plain reason)."""
+    rid = rid or _card_robot(cell, step)
+    if rid is None or cell.objects.get(rid) is None:
+        raise ValueError("Add a robot")
+    motion = step.get("motion") or "belt"
+    if motion not in MOTIONS:
+        raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
+    for key, what in (("table", "the table to put parts on"), ("camera", "the tracking camera")):
+        if cell.objects.get(step.get(key) or "") is None:
+            raise ValueError(f"Choose {what}")
+    task = {"template": "moving", "seed": int(step.get("seed", 0)), "motion": motion, "robot": rid,
+            "table": step["table"], "camera": step["camera"], "zone": step.get("zone") or {"centre": [0.75, 0.0, 0.95]},
+            "products": step.get("products") or [], "launches": step.get("launches") or [],
+            "instruction": INSTRUCTIONS[motion]}
+    if not task["products"] or not task["launches"]:
+        raise ValueError("No parts to send in — load a moving-parts scene (load_random_scene template='moving')")
+    missing = [l["part"] for l in task["launches"] if cell.objects.get(l["part"]) is None]
+    if missing:
+        raise ValueError(f"{len(missing)} of its parts aren't in the cell any more")
+    task["parts"] = [l["part"] for l in task["launches"]]
+    if motion == "belt":
+        conv = cell.objects.get(step.get("conveyor") or "")
+        if conv is None or conv.kind != "conveyor":
+            raise ValueError("Choose the belt the parts ride on")
+        task["conveyor"] = conv.id
+        task["belt_speed"] = float(conv.params.get("speed", 0.2))
+    return task
+
+
+def check(cell, rid: str | None, step: dict) -> str | None:
+    """Why this moving-parts card can't run (None = it can)."""
+    from . import grippers as Gr
+    try:
+        task = task_from_cell(cell, rid, step)
+    except ValueError as e:
+        return str(e.args[0])
+    g = Gr.of_robot(cell.get(task["robot"]).params)
+    if g.type != "jaw":
+        return f"Picking moving parts uses a jaw gripper (the {g.title} is a {g.type} gripper)"
+    if task["motion"] != "belt" and g.look != "catch":
+        return "Catching parts in the air needs the Catch gripper (it has a palm to land on)"
+    widest = max(float(p["size"][1]) for p in task["products"])
+    if widest > g.stroke - 0.02:
+        return f"A part is {widest * 1000:.0f} mm across — the {g.title} opens to {g.stroke * 1000:.0f} mm"
+    if task["motion"] == "belt" and not cell.get(task["conveyor"]).params.get("free"):
+        return "The belt has an end stop — moving-part picking needs a free-running belt"
+    return None
+
+
+class Live:
+    """A moving-parts card running in a session, advanced by however much simulated time the app
+    (or a headless run) gives it."""
+
+    def __init__(self, session, rid: str, step: dict):
+        task = task_from_cell(session.cell, rid, step)
+        self.step_id = step.get("id")
+        session.engine.reset()
+        self.ep = Episode(session=session, task=task, noise_mm=float(step.get("noise_mm", 1.5)))
+        self._gen = self.ep.steps()
+        self.budget = 0.0
+        self.done = False
+        self.result: Result | None = None
+        self.error: str | None = None
+        self.t = 0.0
+
+    def tick(self, sim_seconds: float) -> None:
+        self.budget = min(self.budget + sim_seconds, 0.25)
+        if self.budget <= 0 and sim_seconds > 0:      # a chunk overshot last time: still move on (a caller
+            self.budget = 1e-9                         # asking for the last few ms must not wait forever)
+        while self.budget > 0 and not self.done:
+            try:
+                dt = next(self._gen)
+            except StopIteration as e:
+                self.done, self.result = True, e.value
+                break
+            except Exception as e:                              # a broken loop stops; the app says why
+                self.done, self.error = True, f"{type(e).__name__}: {e}"
+                break
+            self.budget -= dt
+            self.t += dt
+
+    def run_all(self, limit_s: float = 600.0) -> None:
+        while not self.done and self.t < limit_s:
+            self.tick(1.0)
+
+    def status(self) -> dict:
+        ep = self.ep
+        res = self.result or ep.result
+        out = {"running": not self.done, "doing": ep.status if not self.done else "Done", "motion": ep.motion,
+               "parts": len(res.parts), "launched": ep._li, "placed": res.placed, "outcomes": res.counts(),
+               "tracks": [self._track(tr) for tr in ep.tracker.tracks], "sim_s": round(self.t, 1)}
+        if self.done and self.result is not None:
+            out["result"] = self.result.to_dict()
+        if self.error:
+            out["error"] = self.error
+        return out
+
+    def _track(self, tr: Track) -> dict:
+        """What the robot believes about one part right now (from the camera only)."""
+        t = self.ep.eng.time
+        p, v = tr.state_at(t)
+        d = {"track": tr.id, "product": tr.product.key, "in_flight": bool(tr.flying), "locked_on": tr.converged,
+             "pos_mm": [round(float(x) * 1000) for x in p], "vel_mm_s": [round(float(x) * 1000) for x in v]}
+        if tr.product.period:
+            yw, w = tr.yaw_at(t)
+            d.update(yaw_deg=round(math.degrees(_wrap(yw, tr.product.period)), 1), spin_deg_s=round(math.degrees(w), 1))
+        return d

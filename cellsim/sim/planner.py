@@ -572,6 +572,8 @@ class _Planner:
                 self.ai_pick(step, sp)
             elif step["type"] == "depalletize":
                 self.depalletize(step, sp)
+            elif step["type"] == "track_pick":
+                self.track_pick(step, sp)
             else:
                 self.waypoint(step, sp)
             sp.t1 = self.now
@@ -623,6 +625,17 @@ class _Planner:
             return
         if len(self.prog.get("steps", [])) > 1:
             sp.level, sp.reason = WARN, "A Depalletize card runs on its own: the robot's other steps are skipped"
+
+    def track_pick(self, step: dict, sp: StepPlan) -> None:
+        """Picking moving parts can't be planned ahead either (every pick is decided from the
+        camera as the part moves); here it is only checked."""
+        from . import tracking
+        why = tracking.check(self.cell, self.rid, step)
+        if why:
+            sp.level, sp.reason = BAD, why
+            return
+        if len(self.prog.get("steps", [])) > 1:
+            sp.level, sp.reason = WARN, "Picking moving parts runs on its own: the robot's other steps are skipped"
 
     def ai_pick(self, step: dict, sp: StepPlan) -> None:
         """An AI pick card: the AI's decision (which part, where to) as a full pick & place —

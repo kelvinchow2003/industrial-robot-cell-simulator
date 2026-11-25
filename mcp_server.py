@@ -624,6 +624,16 @@ def knock_stack(speed_mps: float | None = None, direction_deg: float | None = No
 
 
 @server.tool()
+def moving_status() -> dict:
+    """While a moving-parts card runs (load_random_scene(template='moving'), then run_program or the app's
+    Run mode): what the robot is doing, parts placed / missed / out of reach so far, and for every part the
+    static depth camera is tracking, what the robot BELIEVES right now — position (mm), velocity (mm/s),
+    yaw and spin (deg, deg/s), whether it is in flight and whether the track is locked on. After the run,
+    `result` has every part's outcome and the estimate errors against the simulator's truth."""
+    return _call("moving_status")
+
+
+@server.tool()
 def depal_status() -> dict:
     """How a running Depalletize card is doing: what it's doing now, boxes cleared / restacked,
     pick outcomes (success, missed, dropped, misplaced, unreachable) and knocks so far."""
@@ -860,6 +870,12 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
     template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
     pallet, an outfeed conveyor, an overhead camera and a Depalletize card (mode and a knock-over
     chosen by the seed when recording datasets).
+    template='moving' (family 'belt', 'fall', 'throw' or 'mixed'): parts that MOVE — riding a free-running
+    belt at a random angle, dropped from a chute high above, or thrown across the cell — a UR10e with a
+    fast jaw (belt) or the Catch gripper (in the air), a static overhead depth camera and a moving-parts
+    card. The robot estimates each part's position, velocity, yaw and spin from the depth images alone,
+    intercepts it within its joint limits and places it squared on the table; MuJoCo contact physics
+    decides if the grip holds. run_program runs it; moving_status shows what the robot believes.
     The same template + seed always gives the same scene. run_program plays it; render_view or
     get_camera_image shows it."""
     return _call("execute", command="random_scene",

@@ -148,6 +148,13 @@ def _finger(tool, side: int, g: G.GripperSpec, b: GripperBuild, z0: float, look:
     s = side
     # contact mode: the rubber pad stands 1.5 mm proud of the finger so it is what touches the part
     proud, pad, steel = (0.0015, PAD, STEEL_TOUCH) if b.contact else (0.0, None, None)
+    if look == "catch":                     # tall pads, fingertips well past the TCP: a part lands between them
+        t, w = 0.012, g.pad[0]
+        tip = L + g.pad[1] / 2 + 0.01
+        _geom(f, GEOM.mjGEOM_BOX, [w / 2, t / 2, (tip - z0) / 2], [0, s * t / 2, (z0 + tip) / 2], list(g.color),
+              touch=steel)
+        _geom(f, GEOM.mjGEOM_BOX, [w / 2, 0.003, g.pad[1] / 2], [0, s * (0.003 - proud), L], RUBBER, touch=pad)
+        return f
     if look == "jaw":
         t, w = 0.012, g.pad[0]
         tip = L + 0.015
@@ -170,7 +177,15 @@ def _finger(tool, side: int, g: G.GripperSpec, b: GripperBuild, z0: float, look:
 def _slide_gripper(spec: mujoco.MjSpec, tool, g: G.GripperSpec, b: GripperBuild) -> None:
     L = g.length
     _hub(tool)
-    if g.look == "jaw":
+    if g.look == "catch":
+        palm = L - g.pad[1] / 2 - 0.012           # the palm plate's top: a part's bottom rests here
+        _geom(tool, GEOM.mjGEOM_BOX, [0.04, g.stroke / 2 + 0.016, 0.03], [0, 0, palm - 0.045], DARK)
+        _geom(tool, GEOM.mjGEOM_CYLINDER, [0.035, (palm - 0.09) / 2], [0, 0, (palm - 0.06) / 2 + 0.015], STEEL)
+        # foam palm: the part lands on it (contact mode), between the open fingers
+        _geom(tool, GEOM.mjGEOM_BOX, [g.pad[0] / 2, g.stroke / 2, 0.006], [0, 0, palm - 0.006], RUBBER,
+              touch=PAD if b.contact else None)
+        z0 = palm - 0.02
+    elif g.look == "jaw":
         body_top = L - 0.13
         _geom(tool, GEOM.mjGEOM_BOX, [0.035, g.stroke / 2 + 0.012, 0.025], [0, 0, body_top + 0.025], DARK)
         _geom(tool, GEOM.mjGEOM_BOX, [0.02, g.stroke / 2 + 0.006, 0.006], [0, 0, body_top + 0.056], STEEL)  # rail
@@ -250,7 +265,7 @@ def add_gripper(spec: mujoco.MjSpec, params: dict, flange_body: str = "wrist_3_l
         _vacuum(tool, g, b)
     elif g.look == "robotiq_2f85":
         _robotiq(spec, tool, g, b)
-    elif g.look in ("jaw", "clamp"):
+    elif g.look in ("jaw", "clamp", "catch"):
         _slide_gripper(spec, tool, g, b)
     elif g.look == "cad":
         _cad(spec, tool, g, b)

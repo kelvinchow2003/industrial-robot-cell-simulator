@@ -756,6 +756,13 @@ class MainWindow(QMainWindow):
                                  f"   ·   {self.last_fps:.0f} fps")
             if s.playing or was_playing:
                 self.runbar.refresh()
+        elif self.mode in ("Run", "Train") and s.track_card() is not None:
+            st = s.live.status() if s.live is not None else None
+            self.hud_lbl.setText(f"t {s.run_time:.1f} s   ·   " +
+                                 (f"{st['placed']} / {st['parts']} parts placed" if st else "moving parts") +
+                                 f"   ·   {self.last_fps:.0f} fps")
+            if s.playing or was_playing:
+                self.runbar.refresh()
         elif self.mode in ("Run", "Train"):
             self.hud_lbl.setText(f"t {s.run_time:.2f} s   ·   cycle {s.cycle_time:.1f} s   ·   "
                                  f"{self.last_fps:.0f} fps")

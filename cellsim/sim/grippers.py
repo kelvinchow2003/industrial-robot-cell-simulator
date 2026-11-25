@@ -89,6 +89,11 @@ _BUILTIN = [
     GripperSpec("robotiq_2f85", "Robotiq 2F-85", "0–85 mm · 0.9 kg", "jaw", 0.925, (0, 0, 0.1558),
                 pad=(0.022, 0.038), stroke=0.085, min_width=0.002, grip_depth=0.02, max_part_kg=5.0,
                 force_n=100.0, look="robotiq_2f85"),
+    # a fast pneumatic jaw for parts in motion (PLAN §19): tall pads and a palm plate that the
+    # part lands on, so it can catch from below as well as pick from a moving belt
+    GripperSpec("catch_jaw", "Catch gripper", "Fast jaw · 0–160 mm · 1.1 kg", "jaw", 1.1, (0, 0, 0.21),
+                pad=(0.07, 0.11), stroke=0.16, min_width=0.03, grip_depth=0.05, max_part_kg=3.0,
+                force_n=220.0, look="catch", color=(0.16, 0.45, 0.85, 1.0)),
     GripperSpec("bag_clamp", "Bag clamp", "Sacks · 4.5 kg", "clamp", 4.5, (0, 0, 0.16),
                 pad=(0.60, 0.22), stroke=0.62, min_width=0.20, max_part_kg=30.0, force_n=600.0,
                 accepts=("bag", "box"), look="clamp", color=(0.95, 0.62, 0.12, 1.0)),

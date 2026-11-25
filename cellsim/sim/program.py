@@ -31,7 +31,7 @@ import numpy as np
 
 from .cell import Cell, CellObject
 
-STEP_TYPES = ("move", "pick", "place", "wait", "palletize", "ai_pick", "depalletize")
+STEP_TYPES = ("move", "pick", "place", "wait", "palletize", "ai_pick", "depalletize", "track_pick")
 MOTIONS = ("joint", "linear")
 
 #: Pointing straight down, yaw 0 (tool z = world -z).
@@ -51,6 +51,7 @@ STEP_STYLE = {
     "palletize": ("📦", "#fff1d6"),
     "ai_pick": ("🤖", "#ece6ff"),
     "depalletize": ("📤", "#e2f4ef"),
+    "track_pick": ("🎯", "#e3f0ff"),
 }
 
 
@@ -105,6 +106,13 @@ def make_step(stype: str, sid: str, **kw) -> dict:
     if stype == "depalletize":
         step.update(pallet=kw.get("pallet"), outfeed=kw.get("outfeed"), mode=str(kw.get("mode") or "continue"),
                     planner=str(kw.get("planner") or "teacher"))
+        return step
+    if stype == "track_pick":
+        # picking parts that move (sim/tracking.py): what moves them and how they enter the cell
+        step.update(motion=str(kw.get("motion") or "belt"), table=kw.get("table"), camera=kw.get("camera"),
+                    conveyor=kw.get("conveyor"), zone=kw.get("zone"), products=kw.get("products") or [],
+                    launches=kw.get("launches") or [], noise_mm=float(kw.get("noise_mm", 1.5)),
+                    seed=int(kw.get("seed", 0)))
         return step
     if stype == "palletize":
         from .pallet_pattern import DEFAULT_SPEC
@@ -196,6 +204,9 @@ def step_title(cell: Cell, step: dict) -> str:
     if t == "depalletize":
         pal = cell.objects.get(step.get("pallet") or "")
         return f"Depalletize {pal.name}" if pal else "Depalletize"
+    if t == "track_pick":
+        return {"belt": "Pick off the moving belt", "fall": "Catch falling parts",
+                "throw": "Catch thrown parts"}.get(step.get("motion"), "Pick moving parts")
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"
@@ -213,6 +224,8 @@ def step_subtitle(cell: Cell, step: dict) -> str:
         return ai_summary(cell, step)
     if t == "depalletize":
         return depal_summary(cell, step)
+    if t == "track_pick":
+        return track_summary(cell, step)
     ref = cell.objects.get(step.get("ref") or "")
     mot = "straight" if step.get("motion") == "linear" else "free move"
     spd = f" · {step.get('speed', 1.0) * 100:.0f}%" if abs(step.get("speed", 1.0) - 1.0) > 1e-6 else ""
@@ -239,6 +252,10 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
         elif s["type"] == "depalletize":
             d.update(pallet=s.get("pallet"), outfeed=s.get("outfeed"), mode=s.get("mode"), planner=s.get("planner"),
                      summary=depal_summary(cell, s))
+        elif s["type"] == "track_pick":
+            d.update(motion=s.get("motion"), parts=len(s.get("launches") or []), table=s.get("table"),
+                     camera=s.get("camera"), conveyor=s.get("conveyor"), depth_noise_mm=s.get("noise_mm"),
+                     summary=track_summary(cell, s))
         elif s["type"] == "palletize":
             d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
                      summary=palletize_summary(cell, s), **pattern_mm(s.get("pattern") or {}))
@@ -291,6 +308,17 @@ def depal_summary(cell: Cell, step: dict) -> str:
     pl = step.get("planner", "teacher")
     who = "teacher (sees everything)" if pl == "teacher" else f"model {pl[6:]}" if pl.startswith("model:") else pl
     return f"{len(task['boxes'])} boxes → {out.name if out else '?'} · {DEPAL_MODES.get(step.get('mode'), step.get('mode'))} · {who}"
+
+
+def track_summary(cell: Cell, step: dict) -> str:
+    """"6 parts · falling · depth camera 60 fps" (or what's missing)."""
+    from . import tracking
+    why = tracking.check(cell, None, step)
+    if why:
+        return why
+    n = len(step.get("launches") or [])
+    how = {"belt": "on a running belt", "fall": "falling", "throw": "thrown"}.get(step.get("motion"), "")
+    return f"{n} parts {how} · seen by a static depth camera"
 
 
 def palletize_summary(cell: Cell, step: dict) -> str:

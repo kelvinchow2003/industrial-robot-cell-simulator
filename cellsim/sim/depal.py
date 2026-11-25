@@ -919,6 +919,8 @@ class Live:
     def tick(self, sim_seconds: float) -> None:
         """Run the loop for about ``sim_seconds`` of simulated time."""
         self.budget = min(self.budget + sim_seconds, 0.25)        # never catch up in a burst
+        if self.budget <= 0 and sim_seconds > 0:                  # a chunk overshot last time: still move on
+            self.budget = 1e-9
         while self.budget > 0 and not self.done:
             try:
                 dt = next(self._gen)

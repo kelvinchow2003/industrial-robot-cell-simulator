@@ -667,12 +667,14 @@ class UpdateStep(_ProgramCommand):
         # always apply onto the original step so a merged drag is one clean edit
         orig = next(s for s in self._before[rid]["steps"] if s["id"] == self.step)
         st = copy.deepcopy(orig)
-        if st["type"] in ("palletize", "ai_pick", "depalletize"):
+        if st["type"] in ("palletize", "ai_pick", "depalletize", "track_pick"):
             if any(v is not None for v in (self.pos, self.rpy, self.world_pos, self.ref, self.motion, self.seconds)):
                 raise CommandError("A Palletize card has no waypoint to move — change its pattern with palletize(step=…)"
                                    if st["type"] == "palletize" else
                                    "A Depalletize card has no waypoint to move — change it with depalletize(step=…)"
                                    if st["type"] == "depalletize" else
+                                   "A moving-parts card has no waypoint — it decides every pick from the camera"
+                                   if st["type"] == "track_pick" else
                                    "An AI pick card has no waypoint to move — ask it again, or change the instruction")
             if self.speed is not None:
                 if not 0.05 <= float(self.speed) <= 1.0:

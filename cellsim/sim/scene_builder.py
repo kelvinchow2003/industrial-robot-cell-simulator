@@ -147,14 +147,15 @@ def _conveyor_xml(obj: CellObject) -> str:
         g.append(f'<geom type="cylinder" size="{t/2 + 0.012:.6g} {W/2:.6g}" pos="{x:.6g} 0 {H - t/2:.6g}" '
                  f'quat="0.7071068 0.7071068 0 0" rgba="0.62 0.64 0.67 1" {vis}/>')
     g.append(f'<geom type="box" size="0.02 {W/2 + 0.03:.6g} 0.02" pos="0 0 0.25" rgba="0.30 0.32 0.35 1" {vis}/>')
-    g.append(f'<geom name="{obj.id}/stop" type="box" size="{conveyor.STOP/2:.6g} {W/2:.6g} {conveyor.STOP_H/2:.6g}" '
-             f'pos="{L/2 - conveyor.STOP/2:.6g} 0 {H + conveyor.STOP_H/2:.6g}" rgba="0.98 0.75 0.15 1"/>')
-    xe = L / 2 - conveyor.STOP - 0.05                    # photo-eye just before the stop
-    for s in (-1, 1):
-        g.append(f'<geom type="box" size="0.012 0.012 0.03" pos="{xe:.6g} {s * (W/2 + 0.04):.6g} {H + 0.04:.6g}" '
-                 f'rgba="0.15 0.16 0.18 1" {vis}/>')
-    g.append(f'<geom type="cylinder" size="0.0025 {W/2 + 0.03:.6g}" pos="{xe:.6g} 0 {H + 0.04:.6g}" '
-             f'quat="0.7071068 0.7071068 0 0" rgba="0.95 0.2 0.2 0.55" {vis}/>')
+    if not obj.params.get("free"):                       # a free-running belt has no end stop / photo-eye
+        g.append(f'<geom name="{obj.id}/stop" type="box" size="{conveyor.STOP/2:.6g} {W/2:.6g} {conveyor.STOP_H/2:.6g}" '
+                 f'pos="{L/2 - conveyor.STOP/2:.6g} 0 {H + conveyor.STOP_H/2:.6g}" rgba="0.98 0.75 0.15 1"/>')
+        xe = L / 2 - conveyor.STOP - 0.05                    # photo-eye just before the stop
+        for s in (-1, 1):
+            g.append(f'<geom type="box" size="0.012 0.012 0.03" pos="{xe:.6g} {s * (W/2 + 0.04):.6g} {H + 0.04:.6g}" '
+                     f'rgba="0.15 0.16 0.18 1" {vis}/>')
+        g.append(f'<geom type="cylinder" size="0.0025 {W/2 + 0.03:.6g}" pos="{xe:.6g} 0 {H + 0.04:.6g}" '
+                 f'quat="0.7071068 0.7071068 0 0" rgba="0.95 0.2 0.2 0.55" {vis}/>')
     # direction chevrons on the frame side so you can see which way it runs
     for x in (-L / 4, L / 4):
         for s in (-1, 1):

@@ -1,0 +1,164 @@
+"""Picking moving parts (PLAN §19): the scenes, the free-running belt, the catch gripper, depth-only
+perception, the Kalman tracker, live runs on a belt and in the air, the card and the API."""
+import math
+
+import mujoco
+import numpy as np
+import pytest
+
+from cellsim.api.backends import HeadlessBackend
+from cellsim.session import Session
+from cellsim.sim import grippers as G
+from cellsim.sim import scenes, tracking as TR
+
+BELT_SEED = 0
+FALL_SEED = 1
+
+
+@pytest.fixture(autouse=True)
+def _data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+
+
+def test_scenes_are_reproducible_and_come_with_a_card():
+    for motion in TR.MOTIONS:
+        a, b = TR.build(3, motion), scenes.build("moving", 3, motion)
+        assert a.cell.to_dict() == b.cell.to_dict() and a.task == b.task
+        t = a.task
+        (st,) = a.cell.programs[t["robot"]]["steps"]
+        assert st["type"] == "track_pick" and st["motion"] == motion
+        assert TR.check(a.cell, t["robot"], st) is None
+        assert Session(a.cell).plan(t["robot"]).level in ("ok", "warn")
+        times = [l["t"] for l in t["launches"]]
+        assert times == sorted(times) and len(times) == len(t["parts"])
+        want = "jaw" if motion == "belt" else "catch_jaw"
+        assert G.of_robot(a.cell.get(t["robot"]).params).key == want
+    with pytest.raises(ValueError, match="motion"):
+        TR.build(0, "teleport")
+    with pytest.raises(ValueError, match="how they move"):
+        scenes.build("moving", 0, "can")
+
+
+def test_the_card_says_what_is_missing():
+    sc = TR.build(0, "fall")
+    rid = sc.task["robot"]
+    st = sc.cell.programs[rid]["steps"][0]
+    sc.cell.get(rid).params["gripper"] = {"key": "jaw", "mode": "contact"}
+    assert "Catch gripper" in TR.check(sc.cell, rid, st)
+    sc.cell.get(rid).params["gripper"] = {"key": "vacuum_cup", "mode": "contact"}
+    assert "jaw" in TR.check(sc.cell, rid, st)
+    belt = TR.build(0, "belt")
+    st = belt.cell.programs[belt.task["robot"]]["steps"][0]
+    belt.cell.get(belt.task["conveyor"]).params["free"] = False
+    assert "end stop" in TR.check(belt.cell, belt.task["robot"], st)
+
+
+def test_free_belt_and_catch_gripper_geometry():
+    sc = TR.build(0, "belt")
+    s = Session(sc.cell)
+    m = s.engine.model
+    conv = sc.task["conveyor"]
+    assert mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"{conv}/stop") < 0       # no end stop
+    fall = Session(TR.build(0, "fall").cell)
+    rid = next(iter(fall.engine.info.robot_joints))
+    gr = fall.engine._grip[rid]
+    assert len(gr["fingers"]) == 2 and len(gr["touch"]) >= 3                      # two fingers + the palm
+
+
+def test_a_part_rides_the_free_belt_at_its_angle_and_runs_off_the_end():
+    sc = TR.build(BELT_SEED, "belt", count=1)
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())                       # the arm stays out of it
+    l = ep.launches[0]
+    eng = ep.eng
+    eng.step(l["t"] + 1.5, control=ep._control)
+    c, v, yaw, _ = ep.truth(l["part"])
+    q = np.array(l["quat"])
+    yaw0 = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
+    assert abs(v[1] - sc.task["belt_speed"]) < 0.02 and abs(v[0]) < 0.01       # belt speed, no drift sideways
+    assert abs(math.remainder(yaw - yaw0, math.pi)) < math.radians(3)           # not squared up by guides
+    eng.step(3.5 / sc.task["belt_speed"], control=ep._control)
+    assert l["part"] in eng.taken_away()                                        # off the end: reject bin
+
+
+def test_depth_perception_measures_a_part_on_the_belt():
+    sc = TR.build(BELT_SEED, "belt", count=1)
+    ep = TR.Episode(sc, noise_mm=1.5)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    eng = ep.eng
+    eng.step(l["t"] + 0.95 / sc.task["belt_speed"], control=ep._control)       # well inside the camera's view
+    c, v, yaw, _ = ep.truth(l["part"])
+    dets = ep.percep.frame()
+    (d,) = [d for d in dets if np.linalg.norm(d.centre - c) < 0.05]
+    assert d.product == l["product"]
+    assert np.linalg.norm(d.centre - c) < 0.006
+    pr = ep.prod[d.product]
+    if pr.period:
+        assert abs(math.degrees(TR._wrap(d.yaw - yaw, pr.period))) < 3
+    # ...and the tracker has its velocity
+    tr = next(tr for tr in ep.tracker.tracks if np.linalg.norm(tr.state_at(eng.time)[0] - c) < 0.05)
+    assert tr.converged and not tr.flying
+    assert np.linalg.norm(tr.state_at(eng.time)[1] - v) < 0.02
+
+
+def test_kalman_track_follows_a_ballistic_flight():
+    pr = TR.Product("can", "cylinder", (0.06, 0.06, 0.11), 0.3, (1, 0, 0))
+    rng = np.random.default_rng(0)
+    p0, v0, g = np.array([0.7, 0, 2.3]), np.array([0.3, -0.2, 0.8]), np.array([0, 0, -9.81])
+    tr = None
+    for k in range(30):
+        t = k / 60
+        p = p0 + v0 * t + 0.5 * g * t * t
+        d = TR.Detection(t, p + rng.normal(0, 0.003, 3), None, "can", 0, 100, 0)
+        tr = TR.Track(d, pr, [(0.0, None)]) if tr is None else (tr.update(d) or tr)
+    assert tr.flying and tr.converged
+    pe, ve = tr.state_at(0.45)                       # predicted ahead: where the catch would be
+    p, v = p0 + v0 * 0.45 + 0.5 * g * 0.45 ** 2, v0 + g * 0.45
+    assert np.linalg.norm(pe - p) < 0.01 and np.linalg.norm(ve - v) < 0.05
+
+
+def test_launched_parts_keep_their_spin():
+    """Regression: a sleeping body given a velocity woke up tumbling (MuJoCo restores a stale velocity)."""
+    sc = TR.build(FALL_SEED, "fall", count=1)
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    eng = ep.eng
+    eng.step(l["t"] + 0.1, control=ep._control)
+    _, _, _, w = ep.truth(l["part"])
+    assert abs(w - l["spin"][2]) < 0.3
+
+
+def test_picks_parts_off_a_moving_belt():
+    res = TR.run(BELT_SEED, "belt", count=2)
+    assert res.placed >= 1, res.to_dict()
+    for p in res.parts:
+        if p.outcome == "placed":
+            assert p.err["at_commit"]["pos_mm"] < 10 and p.err["at_commit"]["vel_mm_s"] < 30
+            assert p.err["placed_off_square_deg"] < 8
+
+
+def test_catches_a_falling_part():
+    res = TR.run(FALL_SEED, "fall", count=1)
+    (p,) = res.parts
+    assert p.outcome == "placed", res.to_dict()
+    assert p.err["at_commit"]["pos_mm"] < 10 and p.err["at_commit"]["vel_mm_s"] < 60
+    assert res.tracking["pos_mm"]["median"] < 6
+
+
+def test_api_and_mcp_methods():
+    b = HeadlessBackend()
+    with pytest.raises(Exception, match="moving"):
+        b.call("moving_status", {})
+    b.call("execute", {"command": "random_scene", "args": {"template": "moving", "seed": FALL_SEED, "family": "fall"}})
+    prog = b.call("get_program", {})
+    (step,) = [st for r in prog["programs"] for st in r["steps"]]
+    assert step["type"] == "track_pick" and step["motion"] == "fall" and step["status"] != "bad"
+    rep = b.call("run_program", {"seconds": 3})
+    st = rep["moving_parts"]
+    assert st["launched"] >= 1 and "outcomes" in st
+    live = b.call("moving_status", {})
+    assert live["motion"] == "fall"
+    for tr in live["tracks"]:
+        assert set(tr) >= {"pos_mm", "vel_mm_s", "in_flight", "locked_on"}

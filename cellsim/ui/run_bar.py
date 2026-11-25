@@ -210,6 +210,26 @@ class RunBar(QFrame):
             self.stats.setText(txt)
             self.timeline.update()
             return
+        tcard = s.track_card()
+        if tcard is not None:                      # moving parts: decided from the camera as they move
+            self.time.setText(f"t {s.run_time:.1f} s")
+            if s.live is not None:
+                st = s.live.status()
+                oc = st["outcomes"]
+                txt = (f"🎯 {st['doing']}   ·   ✓ {st['placed']} / {st['parts']} placed"
+                       f"   ·   👁 {sum(1 for t in st['tracks'] if t['locked_on'])} tracked")
+                bad = sum(v for k, v in oc.items() if k in ("missed", "dropped", "out of reach"))
+                if bad:
+                    txt += f"   ·   ⚠ {bad} not caught"
+                if st.get("error"):
+                    txt += f"   ·   ⛔ {st['error']}"
+            else:
+                from ..sim import tracking
+                why = tracking.check(s.cell, *tcard)
+                txt = f"⛔ {why}" if why else "Press ▶ — the camera tracks every part and the robot intercepts it"
+            self.stats.setText(txt)
+            self.timeline.update()
+            return
         cyc = s.cycle_time
         self.time.setText(f"{min(s.run_time, s.run_length):5.2f} / {s.run_length:.2f} s" if cyc
                           else f"t {s.engine.time:.2f} s")

@@ -189,6 +189,9 @@ class Engine:
                 continue
             on, loc = self._on_belt(belt, pos)
             R, v, L, H = belt[2], belt[6], belt[3], belt[5]
+            if belt[0].params.get("free"):
+                self._free_belt(belt, on, loc, held)
+                continue
             # zero-pressure accumulation: front to back, each part runs until it is ACCUM behind
             # the part ahead (or touches the end stop), then waits — no back-pressure on the pick.
             # A part being lifted off still blocks the queue until it is clear of the belt.
@@ -225,6 +228,33 @@ class Engine:
                 wz = float((Rb @ d.qvel[dof + 3:dof + 6]) @ R[:, 2])
                 tz = float(np.clip(izz * (-err / 0.4 - wz) / 0.05, -fmax * 0.05, fmax * 0.05))
                 d.xfrc_applied[b, 3:6] = R[:, 2] * tz
+
+    def _free_belt(self, belt, on, loc, held) -> None:
+        """A free-running belt (``params["free"]``, PLAN §19): no guides squaring or centring the
+        parts, no end stop and no queue — every part rides at belt speed, keeping whatever angle
+        and offset it landed with, and what nobody picks runs off the end (taken away)."""
+        d = self.data
+        R, v, L = belt[2], belt[6], belt[3]
+        for i in np.flatnonzero(on):
+            oid, b, dof, mass, mu, izz = self._riders[i]
+            if b in held or i in self._sunk:
+                continue
+            if loc[i, 0] > L / 2 - 0.02:                  # off the end: into the reject bin
+                self._sink(i, belt)
+                continue
+            vel = d.qvel[dof:dof + 3]
+            dv = R[:, 0] * v - vel
+            dv -= R[:, 2] * (dv @ R[:, 2])
+            F = mass * dv / 0.05
+            fmax = mu * mass * 9.81
+            nf = float(np.linalg.norm(F))
+            if nf > fmax:
+                F *= fmax / nf
+            d.xfrc_applied[b, :3] = F
+            # the belt carries the part without turning it (rubber grips its base): damp any spin
+            Rb = d.xmat[b].reshape(3, 3)
+            wz = float((Rb @ d.qvel[dof + 3:dof + 6]) @ R[:, 2])
+            d.xfrc_applied[b, 3:6] = R[:, 2] * float(np.clip(-izz * wz / 0.05, -fmax * 0.05, fmax * 0.05))
 
     def _rider_points(self) -> np.ndarray:
         """For every free part: its middle (x, y) at the height of its lowest corner — the point

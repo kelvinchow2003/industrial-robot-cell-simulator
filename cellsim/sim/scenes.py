@@ -45,6 +45,9 @@ TEMPLATES: dict[str, Template] = {t.key: t for t in [
              (3, 5), "pick the {colour} {kind} and put it on the other table"),
     Template("depalletize", "Depalletize", "A 2–3 layer box stack that may get knocked over; clear it onto "
              "the outfeed (or restack the fallen boxes first)", (8, 24), "depalletize the boxes onto the conveyor"),
+    Template("moving", "Moving parts", "Parts on a running belt, falling, or thrown across the cell; a static depth "
+             "camera tracks them and the robot picks or catches each one (family = belt / fall / throw / mixed)",
+             (4, 10), "pick or catch the moving parts and place them squared on the table"),
 ]}
 
 
@@ -80,6 +83,11 @@ class Scene:
 def check(template: str, family: str) -> None:
     if template not in TEMPLATES:
         raise ValueError(f"Unknown template '{template}'. Templates: {', '.join(TEMPLATES)}")
+    if template == "moving":
+        from .tracking import MOTIONS
+        if family not in ("mixed", *MOTIONS):
+            raise ValueError(f"Moving parts: family is how they move — {', '.join(MOTIONS)} or mixed")
+        return
     if template == "depalletize" and family not in ("mixed", "box"):
         raise ValueError("Depalletizing is done with boxes (family 'box')")
     if family != "mixed" and family not in FAMILIES:
@@ -91,6 +99,9 @@ def build(template: str = "pick_place", seed: int = 0, family: str = "mixed", gr
     ``grasp_noise_mm`` shifts the planned grasp off the part's centre (σ, mm): some grasps then
     miss or slip — the failures a model learns from."""
     check(template, family)
+    if template == "moving":                         # its own scene (sim/tracking.py)
+        from . import tracking
+        return tracking.build(seed, None if family == "mixed" else family)
     if template == "depalletize":                    # its own scene (sim/depal.py)
         from . import depal
         return depal.build(seed)

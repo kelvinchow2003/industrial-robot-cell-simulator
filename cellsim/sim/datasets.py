@@ -182,6 +182,9 @@ def record(template: str = "pick_place", seed: int = 0, family: str = "mixed", g
 
     from ..session import Session
     from . import snapping
+    if template == "moving":
+        raise ValueError("Moving-part scenes aren't recorded as datasets yet — run them with run_program, or "
+                         "scripts/track_eval.py for many seeds")
     if template == "depalletize":                       # a closed-loop episode of its own (sim/depal.py)
         from . import depal
         return depal.record(seed, fps, size, cameras, out_dir)

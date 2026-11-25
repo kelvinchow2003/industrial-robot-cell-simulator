@@ -344,6 +344,17 @@ class Dispatcher:
         live = self.session.live
         return live.status() if live is not None else {"running": False}
 
+    def m_moving_status(self) -> dict:
+        """How a running moving-parts card is doing, and what the robot believes about each part it
+        tracks right now (from the depth camera only): position, velocity, yaw, spin, in flight or not."""
+        s = self.session
+        if s.track_card() is None:
+            raise ApiError("No moving-parts card — load_random_scene(template='moving', family='belt'|'fall'|'throw')")
+        live = s.live
+        if live is None or s.depal_card() is not None:
+            return {"running": False, "hint": "run_program (or Run mode) starts it"}
+        return live.status()
+
     def m_get_report(self) -> dict:
         return self.session.report()
 

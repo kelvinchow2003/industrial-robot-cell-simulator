@@ -128,6 +128,18 @@ class Session:
                     return rid, st
         return None
 
+    def track_card(self) -> tuple[str, dict] | None:
+        """(robot, step) of the first moving-parts card (sim/tracking.py), if there is one."""
+        for rid, prog in self.cell.programs.items():
+            for st in prog.get("steps", []):
+                if st.get("type") == "track_pick":
+                    return rid, st
+        return None
+
+    def live_card(self) -> tuple[str, dict] | None:
+        """A card that runs closed loop (decides as it goes): Depalletize or moving parts."""
+        return self.depal_card() or self.track_card()
+
     def start_run(self) -> None:
         """Back to t = 0 and start every robot's program (physics on)."""
         self._check_pools()
@@ -139,6 +151,11 @@ class Session:
             from .sim import depal
             if depal.check(self.cell, *card) is None:
                 self.live = depal.Live(self, *card)
+        elif self.track_card() is not None:     # moving parts: every pick decided from the camera
+            from .sim import tracking
+            card = self.track_card()
+            if tracking.check(self.cell, *card) is None:
+                self.live = tracking.Live(self, *card)
         self.playing = True
 
     def knock(self, speed: float | None = None, angle: float | None = None, from_layer: int | None = None) -> dict:
@@ -188,7 +205,7 @@ class Session:
     def seek(self, t: float) -> None:
         """Jump to time t of the run (re-simulates from the start; physics is deterministic)."""
         playing = self.playing
-        if self.depal_card() is not None:          # closed loop: re-run it from the start up to t
+        if self.live_card() is not None:           # closed loop: re-run it from the start up to t
             self.start_run()
             if self.live is not None:
                 while self.live.t < t - 1e-9 and not self.live.done:
@@ -205,13 +222,17 @@ class Session:
     def step_to_next(self) -> str | None:
         """Run to the end of the current program step (of the longest program) and pause.
         A running Depalletize card: to the end of the current pick."""
-        if self.depal_card() is not None:
+        if self.live_card() is not None:
             if self.live is None or self.live.done:
                 self.start_run()
             if self.live is not None:
-                n = len(self.live.ep.result.looks)
+                def progress():
+                    r = self.live.ep.result
+                    return len(r.looks) if hasattr(r, "looks") else sum(p.outcome not in ("not seen", "not attempted")
+                                                                        for p in r.parts)
+                n = progress()
                 t_end = self.live.t + 120.0
-                while not self.live.done and len(self.live.ep.result.looks) == n and self.live.t < t_end:
+                while not self.live.done and progress() == n and self.live.t < t_end:
                     self.live.tick(0.25)
             self.playing = False
             return None
@@ -300,7 +321,7 @@ class Session:
         if pallets:
             out["pallets"] = pallets
         if self.live is not None:
-            out["depalletize"] = self.live.status()
+            out["depalletize" if self.depal_card() is not None else "moving_parts"] = self.live.status()
         elif self.runner is not None:
             # parts nobody picked that still moved: something bumped them (arm, tool or a carried part)
             out["knocked_parts"] = knocked
