@@ -31,7 +31,7 @@ def test_scenes_are_reproducible_and_come_with_a_card():
         assert Session(a.cell).plan(t["robot"]).level in ("ok", "warn")
         times = [l["t"] for l in t["launches"]]
         assert times == sorted(times) and len(times) == len(t["parts"])
-        want = "jaw" if motion == "belt" else "catch_jaw"
+        want = "jaw" if motion in ("belt", "roll") else "catch_jaw"
         assert G.of_robot(a.cell.get(t["robot"]).params).key == want
     with pytest.raises(ValueError, match="motion"):
         TR.build(0, "teleport")
@@ -145,6 +145,70 @@ def test_catches_a_falling_part():
     assert p.outcome == "placed", res.to_dict()
     assert p.err["at_commit"]["pos_mm"] < 10 and p.err["at_commit"]["vel_mm_s"] < 60
     assert res.tracking["pos_mm"]["median"] < 6
+
+
+def test_sphere_fit_finds_a_ball_from_its_visible_cap():
+    """The camera sees only the upper cap of a ball, with depth noise: the free (Kåsa) fit gives the
+    radius — which ball it is — and the known-radius Gauss-Newton fit the centre."""
+    rng = np.random.default_rng(1)
+    c, r = np.array([0.9, -0.3, 0.79]), 0.04
+    th = rng.uniform(0, 2 * np.pi, 200)
+    el = rng.uniform(0.15, np.pi / 2, 200)               # the cap above ~10 mm over the table
+    pts = c + r * np.column_stack([np.cos(el) * np.cos(th), np.cos(el) * np.sin(th), np.sin(el)])
+    pts = pts + rng.normal(0, 0.0015, pts.shape)
+    c0, R = TR.fit_sphere(pts)
+    assert abs(R - r) < 0.006
+    ce, rms = TR.fit_sphere_r(pts, c0, r)
+    assert np.linalg.norm(ce - c) < 0.0015 and rms < 0.003
+    balls = [TR.Product("ball", "sphere", (0.08,) * 3, 0.1, (1, 1, 0)),
+             TR.Product("softball", "sphere", (0.094,) * 3, 0.15, (0, 1, 0))]
+    assert TR._ball(pts, balls)[1].key == "ball"
+
+
+def test_a_ball_rolls_and_slows_as_the_physics_says():
+    """MuJoCo's ball (condim 6, rolling resistance μ_r) slows at a = 5/7·μ_r·g/r, rolling without slipping."""
+    sc = TR.build(0, "roll", count=1)
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    r = sc.cell.get(l["part"]).params["size"][0] / 2
+    ep.eng.step(l["t"] + 0.2, control=ep._control)
+    (c1, v1, _, _), t1 = ep.truth(l["part"]), ep.eng.time
+    ep.eng.step(1.0, control=ep._control)
+    (c2, v2, _, _), t2 = ep.truth(l["part"]), ep.eng.time
+    s1, s2 = np.linalg.norm(v1[:2]), np.linalg.norm(v2[:2])
+    a_th = TR.roll_decel(l["mu_roll"], r)
+    # launched rolling (no skid): just the rolling-resistance slow-down since the launch
+    assert abs(s1 - (np.linalg.norm(l["vel"][:2]) - a_th * (t1 - l["t"]))) < 0.02
+    a = (s1 - s2) / (t2 - t1)
+    assert abs(a - a_th) < 0.03
+    assert abs(c2[2] - (sc.task["surface_top"] + r)) < 0.004       # on the table, not bouncing
+
+
+def test_roll_track_learns_the_deceleration_and_predicts_where_it_stops():
+    pr = TR.Product("ball", "sphere", (0.08,) * 3, 0.1, (1, 1, 0))
+    rng = np.random.default_rng(0)
+    p0, u, s0, a = np.array([0.9, -1.0, 0.79]), np.array([0.1, 1.0, 0]) / np.hypot(0.1, 1), 0.8, 0.22
+    tr = None
+    for k in range(40):
+        t = k / 60
+        p = p0 + u * (s0 * t - 0.5 * a * t * t)
+        d = TR.Detection(t, p + rng.normal(0, 0.0007, 3), None, "ball", 0, 150, 0)
+        tr = TR.RollTrack(d, pr, [(0.75, None)]) if tr is None else (tr.update(d) or tr)
+    assert not tr.flying and tr.converged
+    decel = -float(tr.x[6:9] @ u)
+    assert abs(decel - a) < 0.06
+    rest = p0 + u * s0 ** 2 / (2 * a)
+    pe, ve = tr.state_at(10.0)                                   # long after it stopped: at rest, not rolling back
+    assert np.linalg.norm(ve) == 0 and np.linalg.norm(pe - rest) < 0.12
+
+
+def test_picks_up_rolling_balls():
+    res = TR.run(0, "roll", count=2)
+    assert res.placed >= 1, res.to_dict()
+    for p in res.parts:
+        if p.outcome == "placed":
+            assert p.err["at_commit"]["pos_mm"] < 10 and p.err["at_grasp"]["pos_mm"] < 20
 
 
 def test_api_and_mcp_methods():

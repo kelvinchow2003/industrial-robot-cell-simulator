@@ -1,0 +1,375 @@
+{
+  "format": "cellsim.cell",
+  "version": 2,
+  "name": "Untitled cell",
+  "counter": 10,
+  "objects": [
+    {
+      "id": "pedestal1",
+      "kind": "pedestal",
+      "name": "Pedestal",
+      "pose": {
+        "pos": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.4,
+          0.4,
+          0.6
+        ],
+        "color": [
+          0.25,
+          0.27,
+          0.3,
+          1.0
+        ]
+      }
+    },
+    {
+      "id": "robot2",
+      "kind": "robot",
+      "name": "UR10e",
+      "pose": {
+        "pos": [
+          0.0,
+          0.0,
+          0.6
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "model": "UR10e",
+        "gripper": {
+          "key": "jaw",
+          "mode": "assisted"
+        }
+      }
+    },
+    {
+      "id": "table3",
+      "kind": "table",
+      "name": "Table",
+      "pose": {
+        "pos": [
+          0.75,
+          0.0,
+          0.0
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          1.2,
+          0.8,
+          0.75
+        ],
+        "color": [
+          0.55,
+          0.57,
+          0.6,
+          1.0
+        ]
+      }
+    },
+    {
+      "id": "bottle4",
+      "kind": "bottle",
+      "name": "Can",
+      "pose": {
+        "pos": [
+          0.6,
+          0.22,
+          0.75
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.066,
+          0.066,
+          0.115
+        ],
+        "diameter": 0.066,
+        "mass": 0.35,
+        "material": "aluminium",
+        "dynamic": true,
+        "shape": "can"
+      }
+    },
+    {
+      "id": "bottle5",
+      "kind": "bottle",
+      "name": "Can 2",
+      "pose": {
+        "pos": [
+          0.85,
+          -0.22,
+          0.75
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.066,
+          0.066,
+          0.115
+        ],
+        "diameter": 0.066,
+        "mass": 0.35,
+        "material": "aluminium",
+        "dynamic": true,
+        "shape": "can",
+        "color": [
+          0.85,
+          0.15,
+          0.15,
+          1
+        ]
+      }
+    },
+    {
+      "id": "bottle6",
+      "kind": "bottle",
+      "name": "Can 3",
+      "pose": {
+        "pos": [
+          0.98,
+          0.2,
+          0.75
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.066,
+          0.066,
+          0.115
+        ],
+        "diameter": 0.066,
+        "mass": 0.35,
+        "material": "aluminium",
+        "dynamic": true,
+        "shape": "can",
+        "color": [
+          0.2,
+          0.4,
+          0.85,
+          1
+        ]
+      }
+    },
+    {
+      "id": "bottle7",
+      "kind": "bottle",
+      "name": "Bottle",
+      "pose": {
+        "pos": [
+          0.62,
+          -0.15,
+          0.75
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.09,
+          0.09,
+          0.32
+        ],
+        "diameter": 0.09,
+        "mass": 1.6,
+        "material": "PET",
+        "dynamic": true,
+        "color": [
+          0.2,
+          0.65,
+          0.3,
+          1
+        ]
+      }
+    },
+    {
+      "id": "box8",
+      "kind": "box",
+      "name": "Small box",
+      "pose": {
+        "pos": [
+          0.85,
+          0.02,
+          0.75
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.25,
+          0.2,
+          0.18
+        ],
+        "mass": 2.5,
+        "material": "cardboard",
+        "dynamic": true
+      }
+    },
+    {
+      "id": "table9",
+      "kind": "table",
+      "name": "Table 2",
+      "pose": {
+        "pos": [
+          0.0,
+          0.95,
+          0.0
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          1.5707963267948966
+        ]
+      },
+      "params": {
+        "size": [
+          1.2,
+          0.8,
+          0.75
+        ],
+        "color": [
+          0.55,
+          0.57,
+          0.6,
+          1.0
+        ]
+      }
+    },
+    {
+      "id": "camera10",
+      "kind": "camera",
+      "name": "Camera",
+      "pose": {
+        "pos": [
+          0.5,
+          0.3,
+          2.4
+        ],
+        "rpy": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "params": {
+        "size": [
+          0.09,
+          0.07,
+          0.06
+        ],
+        "fov": 58.0,
+        "resolution": [
+          640,
+          480
+        ],
+        "aim": null,
+        "mount_height": 2.4,
+        "color": [
+          0.36,
+          0.4,
+          0.46,
+          1.0
+        ]
+      }
+    }
+  ],
+  "programs": {
+    "robot2": {
+      "steps": [
+        {
+          "id": "s1",
+          "type": "ai_pick",
+          "title": "",
+          "instruction": "put the drink that isn't a can on the empty table",
+          "decision": {
+            "instruction": "put the drink that isn't a can on the empty table",
+            "part": "bottle7",
+            "target": "table9",
+            "reason": "Mark 4 is the only tall bottle (the others are cans); table C has nothing on it.",
+            "planner": "mcp",
+            "model": "Claude (MCP)",
+            "camera": ""
+          },
+          "speed": 1.0
+        },
+        {
+          "id": "s2",
+          "type": "ai_pick",
+          "title": "",
+          "instruction": "then the red can onto table 2",
+          "decision": {
+            "instruction": "then the red can onto table 2",
+            "part": "bottle5",
+            "target": "table9",
+            "reason": "Only match for \u201cthen the red can\u201d: the red can 2 (mark 2), onto Table 2 (mark C)",
+            "planner": "offline",
+            "model": "rules",
+            "camera": "camera10/cam",
+            "part_mark": "2",
+            "target_mark": "C",
+            "marks": {
+              "1": "bottle4",
+              "2": "bottle5",
+              "3": "bottle6",
+              "4": "bottle7",
+              "5": "box8",
+              "A": "pedestal1",
+              "B": "table3",
+              "C": "table9"
+            },
+            "place_xy": [
+              0.006999999999999666,
+              0.8430000000000004
+            ]
+          },
+          "speed": 1.0
+        }
+      ],
+      "speed": 0.7,
+      "approach": 0.15
+    }
+  }
+}

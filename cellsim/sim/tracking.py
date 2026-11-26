@@ -1,6 +1,6 @@
 """
 Picking parts that move (PLAN §19, Phase 6f): off a running belt, out of the air as they
-fall, or thrown across the cell.
+fall, thrown across the cell, or a ball rolling across a table.
 
 Everything is decided from a **static depth camera**, the way a real cell would have to:
 
@@ -19,6 +19,12 @@ Everything is decided from a **static depth camera**, the way a real cell would 
   can be there (its joints' real speed and acceleration limits), and goes:
   - *belt* — comes down from above **moving with the part** (conveyor tracking), the jaw turned
     to the part's predicted yaw, closes, lifts off while still moving, places it squared;
+  - *roll* — a ball rolls across a table and slows down (rolling resistance). The camera finds its
+    centre by fitting a sphere to the depth points; a constant-acceleration Kalman filter estimates
+    position, velocity and the deceleration, and predicts where it is at any time — including where it
+    comes to rest. The jaw's closing axis is turned along the ball's heading (that is the direction
+    the prediction is least sure of, and the jaw's opening has the slack), the arm comes down moving
+    with the ball, closes on its equator, lifts, and sets it down on the table;
   - *fall* / *throw* — waits below the predicted flight path with the **catch gripper** facing
     up, the jaw turned to the part's predicted yaw at the catch, **moves down with the part**
     to soften the catch, closes, then places it squared on the table.
@@ -40,8 +46,9 @@ import numpy as np
 
 from . import program as P
 
-MOTIONS = ("belt", "fall", "throw")
-INSTRUCTIONS = {"belt": "pick the parts off the moving belt and place them squared on the table",
+MOTIONS = ("belt", "fall", "throw", "roll")
+INSTRUCTIONS = {"roll": "pick up the rolling balls and set them down on the table",
+                "belt": "pick the parts off the moving belt and place them squared on the table",
                 "fall": "catch the falling parts and place them squared on the table",
                 "throw": "catch the thrown parts and place them squared on the table"}
 G = 9.81
@@ -57,6 +64,12 @@ MIN_BLOB = 18                    # pixels
 CATCH_PROFILES = ((0.45, 0.22, 0.22), (0.3, 0.12, 0.18), (0.0, 0.05, 0.12))
 READY_RISE = 0.22               # in the air: the arm waits this far above the catch height (m)
 PICK_WINDOW = (-0.55, 0.5)       # belt: where along it (world y, m) the robot picks
+#: roll: the ball's rolling-resistance coefficient (m) is a property of ball and table the robot does NOT
+#: know — it estimates the deceleration from the camera
+ROLL_MU = (0.0008, 0.0016)
+#: roll: white-noise jerk of the constant-acceleration Kalman filter (m/s³) along the ball's heading and
+#: across it: rolling resistance acts along the heading (and stops it suddenly); sideways a ball rolls straight
+ROLL_JERK = (0.2, 0.05)
 LATENCY = 0.020                  # camera exposure + processing: a frame reaches the robot this late (s)
 
 
@@ -78,13 +91,17 @@ class Product:
     @property
     def period(self) -> float:
         """Yaw symmetry: a rectangle repeats every 180°, a square every 90°, a cylinder always."""
-        if self.shape == "cylinder":
+        if self.shape in ("cylinder", "sphere"):
             return 0.0
         return math.pi / 2 if abs(self.size[0] - self.size[1]) < 0.008 else math.pi
 
 
 def _catalogue(rng: np.random.Generator, motion: str) -> list[Product]:
     u = rng.uniform
+    if motion == "roll":                         # two ball sizes: the camera tells them apart by radius
+        d1, d2 = u(0.074, 0.080), u(0.090, 0.096)
+        return [Product("ball", "sphere", (d1, d1, d1), u(0.06, 0.15), (0.90, 0.75, 0.10)),
+                Product("softball", "sphere", (d2, d2, d2), u(0.12, 0.20), (0.20, 0.62, 0.35))]
     tall = motion != "belt"                      # parts caught in the air sit in tall pads
     hmin, hmax = (0.07, 0.11) if tall else (0.05, 0.10)
     out = []
@@ -108,22 +125,29 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
     from .scenes import Scene
     rng = np.random.default_rng([int(seed), 4243])
     u = rng.uniform
-    motion = motion or str(rng.choice(MOTIONS))
+    motion = motion or str(rng.choice(("belt", "fall", "throw")))     # (mixed: the seeds made before "roll")
     if motion not in MOTIONS:
         raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
     cell = Cell(name=f"Moving parts ({motion}) · seed {seed}")
     run = CommandStack(cell).run
     ped = run("add_object", {"item": "pedestal_low"})["id"]
     rob = run("add_object", {"item": "ur10e", "on": ped})["id"]
-    run("mount_gripper", {"robot": rob, "gripper": "jaw" if motion == "belt" else "catch_jaw", "mode": "contact"})
+    run("mount_gripper", {"robot": rob, "gripper": "jaw" if motion in ("belt", "roll") else "catch_jaw",
+                          "mode": "contact"})
     # the table the parts go on: beside the belt, or close to the catch zone (a short swing)
-    table = run("add_object", {"item": "table", "object_name": "Place table",
-                               "pos": [0.12 if motion == "belt" else 0.25, -0.95, 0],
-                               "rpy": [0, 0, math.pi / 2]})["id"]
+    if motion == "roll":                     # beside the long table the balls roll along
+        table = run("add_object", {"item": "table", "object_name": "Place table", "pos": [-0.12, -0.95, 0]})["id"]
+    else:
+        table = run("add_object", {"item": "table", "object_name": "Place table",
+                                   "pos": [0.12 if motion == "belt" else 0.25, -0.95, 0],
+                                   "rpy": [0, 0, math.pi / 2]})["id"]
     # parts wait on a buffer table well away from the robot (the feeder takes them from there)
     buf = run("add_object", {"item": "table", "object_name": "Part buffer", "pos": [-1.6, 1.6, 0]})["id"]
     products = _catalogue(rng, motion)
     n = int(count or (8 if motion == "belt" else 6))
+    if motion == "roll":
+        # each ball's own rolling resistance (the robot doesn't know it)
+        mus = {pr.key: [round(float(u(*ROLL_MU)), 5) for _ in range(n)] for pr in products}
 
     task = {"template": "moving", "seed": int(seed), "motion": motion, "robot": rob, "table": table,
             "instruction": INSTRUCTIONS[motion], "products": [p.__dict__ | {"size": list(p.size), "colour": list(p.colour)}
@@ -136,6 +160,13 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
         task.update(conveyor=conv, belt_speed=speed)
         cam_xy, cam_h, fov = (0.82 + u(-0.05, 0.05), u(-0.1, 0.1)), 2.3 + u(-0.1, 0.1), 60.0 + u(-3, 3)
         task["zone"] = {"centre": [0.82, 0.0, 0.75]}
+    elif motion == "roll":
+        # a long table the balls are rolled along (from the far end, towards and past the robot)
+        surf = run("add_object", {"item": "table", "object_name": "Rolling table", "pos": [0.9, 0.0, 0],
+                                  "rpy": [0, 0, math.pi / 2], "params": {"size": [2.8, 0.7, 0.75]}})["id"]
+        task.update(surface=surf, surface_top=0.75)
+        cam_xy, cam_h, fov = (0.9 + u(-0.05, 0.05), u(-0.1, 0.1)), 2.6 + u(-0.1, 0.1), 62.0 + u(-2, 2)
+        task["zone"] = {"centre": [0.9, 0.0, 0.75]}
     else:
         centre = np.array([0.72 + u(-0.04, 0.04), u(-0.08, 0.08), 0.95])
         task["zone"] = {"centre": [float(v) for v in centre]}
@@ -160,7 +191,10 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
         pos = [bt.pose.pos[0] - 0.45 + gx * 0.2, bt.pose.pos[1] - 0.25 + gy * 0.2, 0.75]
         params = {"size": list(pr.size), "mass": round(pr.mass, 3), "color": [*pr.colour, 1.0],
                   "friction": round(u(0.6, 0.9), 2)}
-        if pr.shape == "cylinder":
+        if pr.shape == "sphere":
+            item = "ball"
+            params.update(diameter=pr.size[0], shape="ball", material="rubber", rolling=mus[pr.key][k])
+        elif pr.shape == "cylinder":
             item = "can"
             params.update(diameter=pr.size[0], shape="can", material="aluminium")
         else:
@@ -169,13 +203,15 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
         pid = run("add_object", {"item": item, "object_name": f"{pr.key.title()} {k + 1}", "pos": pos,
                                  "params": params})["id"]
         parts.append(pid)
-        launches.append(_launch(rng, motion, task, pr, t) | {"part": pid, "product": pr.key})
+        mu = params.get("rolling")
+        launches.append(_launch(rng, motion, task, pr, t, mu) | {"part": pid, "product": pr.key})
         # the feeder is paced to about the robot's cycle (catch / pick, place squared, back)
-        t += u(4.2, 5.6) if motion == "belt" else u(6.8, 8.0)
+        t += u(4.2, 5.6) if motion in ("belt", "roll") else u(6.8, 8.0)
     task.update(parts=parts, launches=launches)
     prog = P.program_of(cell, rob, create=True)
     prog["steps"] = [P.make_step("track_pick", "track1", motion=motion, table=table, camera=cam,
-                                 conveyor=task.get("conveyor"), zone=task["zone"], products=task["products"],
+                                 conveyor=task.get("conveyor"), surface=task.get("surface"),
+                                 zone=task["zone"], products=task["products"],
                                  launches=launches, seed=int(seed))]
     return Scene(cell, task)
 
@@ -187,9 +223,34 @@ def _yaw_quat(yaw: float, tilt: tuple[float, float] = (0.0, 0.0)) -> list[float]
     return [float(v) for v in q]
 
 
-def _launch(rng, motion: str, task: dict, pr: Product, t: float) -> dict:
+def roll_decel(mu: float, r: float) -> float:
+    """Deceleration (m/s²) of a solid ball rolling without slipping against rolling resistance μ_r (m):
+    m·a = -F,  I·α = F·r - μ_r·m·g,  a = r·α,  I = 2/5·m·r²   →   a = 5/7 · μ_r·g / r."""
+    return 5.0 / 7.0 * mu * G / r
+
+
+def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | None = None) -> dict:
     """Where and how a part enters the cell (bottom-centre position, orientation, velocity, spin)."""
     u = rng.uniform
+    if motion == "roll":
+        # rolled from the far end of the table, towards (and maybe past) the robot, at an angle;
+        # it comes to rest after d = v²/(2a) — somewhere in, or beyond, the robot's reach
+        r = pr.size[0] / 2
+        a = roll_decel(float(mu), r)
+        d = u(1.15, 1.9)
+        v = math.sqrt(2 * a * d)
+        x0 = 0.9 + u(-0.15, 0.15)
+        x_end = 0.9 + u(-0.2, 0.2)                       # stays on the 0.7 m wide table
+        y0 = -1.25
+        ang = math.atan2(x_end - x0, d)                  # heading off +y (rad)
+        vel = np.array([math.sin(ang), math.cos(ang), 0.0]) * v
+        spin = np.cross([0.0, 0.0, 1.0], vel) / r        # rolling without slipping: ω = ẑ × v / r
+        # the free joint's velocity is that of the body origin — the ball's bottom, the contact point, which
+        # is at rest when rolling: v_o = v - ω × (r ẑ) = 0 ("vel" stays the centre's, for reading)
+        v_o = vel - np.cross(spin, [0.0, 0.0, r])
+        return {"t": round(t, 3), "pos": [float(x0), y0, float(task["surface_top"]) + 0.0005],
+                "quat": [1.0, 0.0, 0.0, 0.0], "vel": [float(x) for x in vel], "spin": [float(x) for x in spin],
+                "origin_vel": [float(x) for x in v_o], "mu_roll": float(mu)}
     yaw = float(u(-math.pi, math.pi))
     if motion == "belt":
         half = (0.5 - max(pr.size[:2])) / 2 - 0.03
@@ -331,7 +392,15 @@ class Perception:
         return out
 
     def _measure(self, t: float, pw: np.ndarray) -> Detection | None:
-        """Top face of a blob → centre, yaw, product."""
+        """Top face of a blob → centre, yaw, product (a ball: a sphere fitted to the blob → centre)."""
+        balls = [p for p in self.products if p.shape == "sphere"]
+        if balls:
+            hit = _ball(pw, balls)
+            if hit is not None:
+                c, pr = hit
+                return Detection(t, c, None, pr.key, float(c[2] + pr.size[0] / 2), len(pw), 0.0)
+            if len(balls) == len(self.products):
+                return None
         fit = _top_face(pw, self.rng)
         if fit is None:
             return None
@@ -381,6 +450,54 @@ class Perception:
             d = e1 * math.cos(ang) + e2 * math.sin(ang)
             yaw = _wrap(math.atan2(d[1], d[0]), math.pi)
         return Detection(t, centre, yaw, best.key, float(face[2]), len(pw), tilt, face, nrm)
+
+
+def fit_sphere(pw: np.ndarray) -> tuple[np.ndarray, float]:
+    """Algebraic least-squares sphere (Kåsa): |p|² = 2 p·c + k with k = R² - |c|² is LINEAR in (c, k).
+    Returns (centre, radius)."""
+    A = np.column_stack([2 * pw, np.ones(len(pw))])
+    b = (pw ** 2).sum(1)
+    sol, *_ = np.linalg.lstsq(A, b, rcond=None)
+    c = sol[:3]
+    return c, float(math.sqrt(max(sol[3] + c @ c, 1e-12)))
+
+
+def fit_sphere_r(pw: np.ndarray, c0: np.ndarray, r: float, iters: int = 6) -> tuple[np.ndarray, float]:
+    """Geometric fit with the radius KNOWN: Gauss-Newton on Σ (|p_i - c| - r)². Jacobian of each
+    residual w.r.t. c is -(p_i - c)/|p_i - c|. Returns (centre, RMS residual)."""
+    c = np.asarray(c0, float).copy()
+    for _ in range(iters):
+        d = pw - c
+        n = np.linalg.norm(d, axis=1)
+        n = np.maximum(n, 1e-9)
+        res = n - r
+        J = -d / n[:, None]
+        dc, *_ = np.linalg.lstsq(J, -res, rcond=None)
+        c = c + dc
+        if np.linalg.norm(dc) < 1e-5:
+            break
+    res = np.linalg.norm(pw - c, axis=1) - r
+    return c, float(np.sqrt(np.mean(res ** 2)))
+
+
+def _ball(pw: np.ndarray, balls: list[Product]):
+    """Is this blob one of the balls? (centre, product) or None. The blob is the visible cap of the
+    ball: fit a free sphere first (its radius says which ball), then refit with that ball's known radius
+    — robust even when the arm hides part of it."""
+    if len(pw) < 15:
+        return None
+    c0, R = fit_sphere(pw)
+    best = None
+    for pr in balls:
+        r = pr.size[0] / 2
+        c, rms = fit_sphere_r(pw, c0 if abs(R - r) < 0.03 else pw.mean(0) - [0, 0, r * 0.5], r)
+        score = rms + 0.5 * abs(R - r)
+        if best is None or score < best[0]:
+            best = (score, c, pr, rms, R)
+    _, c, pr, rms, R = best
+    if rms > 0.004 or abs(R - pr.size[0] / 2) > 0.012:
+        return None
+    return c, pr
 
 
 def _top_face(pw: np.ndarray, rng, tol: float = 0.004):
@@ -468,6 +585,8 @@ def _wrap(a: float, period: float) -> float:
 class Track:
     """One part followed through the frames: Kalman filters for position/velocity and yaw/spin."""
     _next = 1
+    #: measurement noise of a detected centre (m, σ per axis): a top-face fit
+    R_MEAS = (0.003, 0.003, 0.004)
 
     def __init__(self, det: Detection, product: Product, supports: list[tuple]):
         self.id = Track._next
@@ -510,6 +629,15 @@ class Track:
         v[2] = 0.0
         return p + v * dt, v
 
+    def _propagate(self, t: float) -> np.ndarray:
+        p, v = self.state_at(t)
+        return np.r_[p, v]
+
+    def _Q(self, dt: float) -> np.ndarray:
+        sa = 0.6 if self.flying else 0.4                     # unmodelled acceleration (m/s²)
+        G_ = np.r_[np.full(3, dt * dt / 2), np.full(3, dt)]
+        return np.diag(G_ ** 2) * sa ** 2
+
     def yaw_at(self, t: float) -> tuple[float, float]:
         dt = t - self.t
         return float(self.yaw[0] + self.yaw[1] * dt), float(self.yaw[1])
@@ -520,12 +648,8 @@ class Track:
             return
         self.flying = not self.supported()
         F = self._F(dt)
-        p, v = self.state_at(t)
-        self.x = np.r_[p, v]
-        sa = 0.6 if self.flying else 0.4                     # unmodelled acceleration (m/s²)
-        G_ = np.r_[np.full(3, dt * dt / 2), np.full(3, dt)]
-        Q = np.diag(G_ ** 2) * sa ** 2
-        self.P = F @ self.P @ F.T + Q
+        self.x = self._propagate(t)
+        self.P = F @ self.P @ F.T + self._Q(dt)
         Fy = np.array([[1, dt], [0, 1.0]])
         self.yaw = Fy @ self.yaw
         Qy = np.diag([dt * dt / 2, dt]) ** 2 * 3.0 ** 2      # spin changes (rad/s²)
@@ -541,13 +665,14 @@ class Track:
             if self.product.period == 0:
                 det.yaw = None
         self.predict(det.t)
-        H = np.hstack([np.eye(3), np.zeros((3, 3))])
-        R = np.diag([0.003, 0.003, 0.004]) ** 2
+        nx = len(self.x)
+        H = np.hstack([np.eye(3), np.zeros((3, nx - 3))])
+        R = np.diag(self.R_MEAS) ** 2
         y = det.centre - H @ self.x
         S = H @ self.P @ H.T + R
         K = self.P @ H.T @ np.linalg.inv(S)
         self.x = self.x + K @ y
-        self.P = (np.eye(6) - K @ H) @ self.P
+        self.P = (np.eye(nx) - K @ H) @ self.P
         per = self.product.period
         if det.yaw is not None and per > 0:
             if self.n_yaw == 0:
@@ -570,6 +695,111 @@ class Track:
         sv = math.sqrt(max(self.P[3, 3], self.P[4, 4], self.P[5, 5]))
         yaw_ok = self.product.period == 0 or self.n_yaw >= 4
         return self.n >= 5 and sp < 0.006 and sv < 0.08 and yaw_ok
+
+
+class RollTrack(Track):
+    """A ball rolling on a surface: a constant-ACCELERATION Kalman filter, state x = [p, v, a] (9).
+    Rolling resistance gives a nearly constant deceleration along the heading, so the model is exact
+    until the ball stops; the filter learns the deceleration from the frames (the robot doesn't know the
+    ball's rolling resistance). Prediction knows a ball doesn't roll backwards: it stops when v·v̂ = 0."""
+
+    #: a sphere fitted to ~150 depth points: its centre is good to well under a millimetre
+    R_MEAS = (0.001, 0.001, 0.0015)
+
+    def __init__(self, det: Detection, product: Product, supports: list[tuple]):
+        super().__init__(det, product, supports)
+        self.x = np.r_[det.centre, np.zeros(6)]
+        self.P = np.diag([0.004 ** 2] * 3 + [1.5 ** 2] * 3 + [0.6 ** 2] * 3)
+
+    @property
+    def radius(self) -> float:
+        return self.product.size[0] / 2
+
+    def _F(self, dt: float):
+        F = np.eye(9)
+        F[:3, 3:6] = np.eye(3) * dt
+        F[:3, 6:] = np.eye(3) * dt * dt / 2
+        F[3:6, 6:] = np.eye(3) * dt
+        return F
+
+    def _Q(self, dt: float) -> np.ndarray:
+        g = np.array([dt ** 3 / 6, dt * dt / 2, dt])
+        if self.flying:                                     # off the table: falling — jerk is large
+            S = np.eye(3) * 30.0 ** 2
+        else:
+            # anisotropic: the jerk is along the heading u (rolling resistance, coming to rest), hardly across
+            # it (n) and not at all vertically — so the filter's uncertainty grows ALONG the path
+            v = self.x[3:5]
+            sp = float(np.linalg.norm(v))
+            u = np.r_[v / sp, 0.0] if sp > 0.05 else None
+            j_par, j_perp = ROLL_JERK
+            if u is None:
+                S = np.diag([j_par ** 2, j_par ** 2, 0.05 ** 2])
+            else:
+                n = np.array([-u[1], u[0], 0.0])
+                S = j_par ** 2 * np.outer(u, u) + j_perp ** 2 * np.outer(n, n) + np.diag([0, 0, 0.05 ** 2])
+        return np.kron(np.outer(g, g), S)
+
+    def stop_time(self) -> float:
+        """Time from the filter's time until the ball comes to rest (inf if it isn't slowing)."""
+        v, a = self.x[3:5], self.x[6:8]
+        s = float(np.linalg.norm(v))
+        if s < 1e-3:
+            return 0.0
+        a_par = float(a @ v) / s                            # deceleration along the heading (< 0)
+        return s / -a_par if a_par < -1e-4 else math.inf
+
+    def state_at(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        dt = t - self.t
+        p, v, a = self.x[:3].copy(), self.x[3:6].copy(), self.x[6:].copy()
+        if self.flying:
+            p = p + v * dt + 0.5 * np.array([0, 0, -G]) * dt * dt
+            return p, v + np.array([0, 0, -G]) * dt
+        v[2] = a[2] = 0.0
+        if dt <= 0:
+            return p + v * dt + 0.5 * a * dt * dt, v + a * dt
+        ts = self.stop_time()
+        if dt >= ts:                                        # at rest from t + ts on
+            return p + v * ts + 0.5 * a * ts * ts, np.zeros(3)
+        return p + v * dt + 0.5 * a * dt * dt, v + a * dt
+
+    def _propagate(self, t: float) -> np.ndarray:
+        x = self._F(t - self.t) @ self.x
+        if not self.flying:
+            x[5] = x[8] = 0.0
+        return x
+
+    def update(self, det: Detection, products: dict | None = None) -> None:
+        if self.n == 1 and det.t - self.t > 1e-4:
+            # two-point initialisation: the velocity from the first two centres (finite difference), so the
+            # filter doesn't start from "at rest" — that start shows up as a large false deceleration
+            dt = det.t - self.t
+            v = (det.centre - self.x[:3]) / dt
+            v[2] = 0.0
+            sr = np.array(self.R_MEAS)
+            self.x = np.r_[det.centre, v, np.zeros(3)]
+            self.P = np.diag(np.r_[sr ** 2, 2 * sr ** 2 / dt ** 2, [0.6 ** 2] * 3])
+            self.t = det.t
+            self.n += 1
+            self.last_seen = det.t
+            self.flying = not self.supported()
+            return
+        super().update(det, products)
+
+    def cov_at(self, t: float) -> np.ndarray:
+        """Predicted 2×2 covariance of the ball's x-y position at time t (no new frames): the estimate's own
+        uncertainty carried forward, F P Fᵀ. (The filter's jerk noise Q is there to let it follow the one
+        sudden change — coming to rest — which the stop-aware prediction already models.)"""
+        dt = max(t - self.t, 0.0)
+        F = self._F(dt)
+        return (F @ self.P @ F.T)[:2, :2]
+
+    @property
+    def converged(self) -> bool:
+        sp = math.sqrt(max(self.P[0, 0], self.P[1, 1]))
+        sv = math.sqrt(max(self.P[3, 3], self.P[4, 4]))
+        sa = math.sqrt(max(self.P[6, 6], self.P[7, 7]))
+        return self.n >= 20 and sp < 0.003 and sv < 0.012 and sa < 0.03
 
 
 class Tracker:
@@ -595,7 +825,9 @@ class Tracker:
                 tr.update(dets[best], self.products)
         for i, d in enumerate(dets):
             if i not in used:
-                self.tracks.append(Track(d, self.products[d.product], self.supports))
+                pr = self.products[d.product]
+                cls = RollTrack if pr.shape == "sphere" else Track
+                self.tracks.append(cls(d, pr, self.supports))
         self.tracks = [tr for tr in self.tracks if t - tr.last_seen < 0.25]
 
 
@@ -742,10 +974,10 @@ class Episode:
         self.on_frame = on_frame
         rng = np.random.default_rng([int(self.task["seed"] if seed is None else seed), 99])
         if size is None:
-            size = (320, 240) if self.motion == "belt" else (400, 300)
+            size = {"belt": (320, 240), "roll": (480, 360)}.get(self.motion, (400, 300))
         self.percep = Perception(self.eng, self.task["camera"], self.products, size, noise_mm, rng)
         self.gr = self.eng.gripper(self.rid)
-        self.up = self.motion != "belt"
+        self.up = self.motion not in ("belt", "roll")
         tb = self.cell.get(self.task["table"])
         self.table_top = snapping.top_z(tb)
         # surfaces a part can come to rest on: the floor, the table, the belt (each only over its footprint)
@@ -754,6 +986,10 @@ class Episode:
             conv = self.cell.get(self.task["conveyor"])
             self.belt_top = float(conv.params["size"][2])
             supports.append((self.belt_top, conv))
+        self.surface = None
+        if self.task.get("surface"):
+            self.surface = self.cell.get(self.task["surface"])
+            supports.append((snapping.top_z(self.surface), self.surface))
         self.tracker = Tracker(self.products, supports)
         self.percep.supports = supports
         self.launches = sorted(self.task["launches"], key=lambda l: l["t"])
@@ -773,7 +1009,7 @@ class Episode:
         self._next_ctrl = 0.0
         self.status = "starting"
         self.frames = 0
-        self._err = {"pos_mm": [], "vel_mm_s": [], "yaw_deg": [], "spin_deg_s": []}
+        self._err = {"pos_mm": [], "vel_mm_s": [], "yaw_deg": [], "spin_deg_s": [], "along_mm": [], "across_mm": []}
         self.done_tracks: set[int] = set()
         self.slots = self._slots(tb)
         self._slot_i = 0
@@ -827,6 +1063,8 @@ class Episode:
         c = np.array(self.task["zone"]["centre"], float)
         if self.motion == "belt":
             return tool_frame([c[0], -0.25, self.belt_top + 0.25], math.pi / 2, up=False)
+        if self.motion == "roll":                     # above the table, jaw closing along the roll direction
+            return tool_frame([c[0] - 0.1, -0.3, c[2] + 0.3], math.pi / 2, up=False)
         # where a catch starts: above the catch height, since the arm moves down with the part
         # the jaw ready across the usual line of flight (throws come in along x: close along y), so a
         # catch rarely needs a big turn of the wrist
@@ -918,7 +1156,7 @@ class Episode:
         qa, da = m.jnt_qposadr[j], m.jnt_dofadr[j]
         d.qpos[qa:qa + 3] = l["pos"]
         d.qpos[qa + 3:qa + 7] = l["quat"]
-        d.qvel[da:da + 3] = l["vel"]
+        d.qvel[da:da + 3] = l.get("origin_vel", l["vel"])
         R = np.zeros(9)
         mujoco.mju_quat2Mat(R, np.array(l["quat"]))
         d.qvel[da + 3:da + 6] = R.reshape(3, 3).T @ np.array(l["spin"])   # free joint: body-frame angular velocity
@@ -961,7 +1199,8 @@ class Episode:
                 continue
             c, _, _, _ = self.truth(p.part)
             b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, p.part)
-            upright = abs(d.xmat[b].reshape(3, 3)[2, 2]) > 0.95
+            upright = (abs(d.xmat[b].reshape(3, 3)[2, 2]) > 0.95
+                       or self.eng.part_obj(p.part).params.get("shape") == "ball")      # a ball has no "upright"
             h = float(self.eng.part_obj(p.part).params["size"][2])
             if not (upright and snapping.contains(tb, c[:2]) and abs(c[2] - (self.table_top + h / 2)) < 0.02):
                 p.outcome, p.why = "dropped", "knocked over after it was placed"
@@ -985,6 +1224,11 @@ class Episode:
         p, ve = tr.state_at(t)
         out = {"pos_mm": round(float(np.linalg.norm(p - c)) * 1000, 1),
                "vel_mm_s": round(float(np.linalg.norm(ve - v)) * 1000, 1)}
+        if isinstance(tr, RollTrack) and float(np.linalg.norm(v[:2])) > 0.02:
+            u = v[:2] / np.linalg.norm(v[:2])                 # split along / across the TRUE heading
+            e = (p - c)[:2]
+            out["along_mm"] = round(float(e @ u) * 1000, 1)
+            out["across_mm"] = round(float(e @ np.array([-u[1], u[0]])) * 1000, 1)
         per = tr.product.period
         if per > 0:
             ye, we = tr.yaw_at(t)
@@ -998,7 +1242,7 @@ class Episode:
         for tr in self.tracker.tracks:
             if tr.n < 5 or tr.id in self.done_tracks:
                 continue
-            if (self.motion == "belt") == tr.flying:
+            if (self.motion in ("belt", "roll")) == tr.flying:
                 continue
             if self.motion != "belt" and tr.state_at(tf)[0][2] < self.task["zone"]["centre"][2] - 0.15:
                 continue                       # below the catch zone: it hit something, or is about to
@@ -1025,6 +1269,7 @@ class Episode:
         self._apply_target(t)
 
     _qd_ff = np.zeros(6)
+    _ik_misses = 0
 
     def _apply_target(self, t: float) -> None:
         if self._target is None:
@@ -1036,7 +1281,14 @@ class Episode:
             return
         q = self._ik(val)
         if q is None:
-            return                       # keep the last good target (the servo holds)
+            # keep the last good target; through a brief miss keep moving (a hand riding along a belt must not
+            # stop for one tick), but after a few in a row HOLD — a stale velocity feedforward kept the arm
+            # drifting on, down into the part it had just put on the table
+            self._ik_misses += 1
+            if self._ik_misses >= 3:
+                self._qd_ff = np.zeros(6)
+            return
+        self._ik_misses = 0
         self.q_ik = q
         if vel is not None:
             J = self.kin.jacobian(q)
@@ -1083,6 +1335,19 @@ class Episode:
             return "T", T, np.r_[(T1[:3, 3] - T0[:3, 3]) * ds / dur, rv * ds / dur]
         return tgt, (lambda: self.eng.time >= t0 + dur)
 
+    def _rise(self, T_from: np.ndarray, z_want: float, z_min: float, speed: float = 0.5):
+        """Straight up from ``T_from`` to height ``z_want`` (or as high as the arm can get, not below
+        ``z_min``), solved up front with the full IK and done as a joint move — a Cartesian line whose IK
+        fails part way silently stops short. Returns the height reached (via the generator's value)."""
+        for z in np.arange(z_want, z_min - 1e-6, -0.05):
+            T = T_from.copy()
+            T[2, 3] = z
+            q = self._solve(T)
+            if q is not None:
+                yield self._joint_move(q, speed)
+                return float(z)
+        return float(self._tcp()[2, 3])
+
     def _hold(self, seconds: float):
         q = self.servo.q.copy()
         t0 = self.eng.time
@@ -1127,6 +1392,7 @@ class Episode:
 
     # choosing a part --------------------------------------------------------
     def _candidates(self) -> list[Track]:
+        from . import snapping
         out = []
         now = self.eng.time
         for tr in self.tracker.tracks:
@@ -1137,7 +1403,10 @@ class Episode:
             p, v = tr.state_at(now)
             if np.linalg.norm(p - self._tcp()[:3, 3]) < 0.15:
                 continue                              # the part in the jaw (or just let go of)
-            if self.motion == "belt":
+            if self.motion == "roll":
+                if tr.flying or self.surface is None or not snapping.contains(self.surface, p[:2]):
+                    continue                          # off the table (fell, or already placed)
+            elif self.motion == "belt":
                 if tr.flying:
                     continue
             elif not tr.flying:
@@ -1204,7 +1473,9 @@ class Episode:
                 continue
             n_done = len(self.done_tracks)
             for tr in cands:
-                if self.motion == "belt":
+                if self.motion == "roll":
+                    yield from self._pick_rolling(tr)
+                elif self.motion == "belt":
                     yield from self._pick_from_belt(tr)
                 else:
                     yield from self._catch(tr)
@@ -1285,6 +1556,105 @@ class Episode:
 
         def up(s):
             k, dk = _min_jerk(s / lift)
+            return 0.15 * k, 0.15 * dk / lift
+        yield follow(up, t0), (lambda: self.eng.time >= t0 + lift)
+        yield from self._place(pid, pr)
+
+    def _grasp_dz(self, pr: Product) -> float:
+        """Picking from above: how far the TCP is above the part's centre. A ball is held on its equator
+        (the widest place — the squeeze can't push it up or down out of the jaw)."""
+        if pr.shape == "sphere":
+            return 0.0
+        return pr.size[2] / 2 - min(self.gr.grip_depth, pr.size[2] * 0.45)
+
+    # ---- roll: a ball slowing down on a table
+    def _roll_yaw(self, v: np.ndarray, current: float) -> float:
+        """Jaw direction (tool y = the closing axis) for a ball rolling with velocity v: ALONG its heading.
+        The prediction is least sure along the heading (timing / deceleration errors) and sure across it
+        (a ball rolls straight); the jaw's opening (stroke − Ø) has slack along its closing axis, the pads'
+        width across it. Either way round (180°): the nearest to where the jaw points now."""
+        if float(np.linalg.norm(v[:2])) < 0.05:
+            return current                                # at rest: any direction holds a ball
+        heading = math.atan2(v[1], v[0])
+        return current + _wrap(heading - current, math.pi)
+
+    def _pick_rolling(self, tr: "RollTrack"):
+        from . import snapping
+        now = self.eng.time
+        pr = tr.product
+        hover = 0.09                                       # low: the arm hides the ball from the camera
+        yaw0 = self._tool_yaw_now()
+        p_now, v_now = tr.state_at(now)
+        if not snapping.contains(self.surface, p_now[:2]):
+            return
+        # the earliest time the arm can be above the ball's PREDICTED position (its joints' real speed and
+        # acceleration limits), before it rolls off the table or out of reach
+        t_i, q_i = None, None
+        for dt in np.arange(0.3, 3.0, 0.1):
+            p, v = tr.state_at(now + dt)
+            if not snapping.contains(self.surface, p[:2], margin=-0.05):
+                break                                     # would be gone over the edge by then
+            T = tool_frame(p + [0, 0, hover], self._roll_yaw(v, yaw0), up=False)
+            q = self._solve(T, fast=True)
+            if q is None:
+                continue
+            if _move_time(self.servo.q, q, self.vmax * 0.9) * 1.1 + 0.1 < dt:
+                t_i, q_i = now + dt, q
+                break
+        if t_i is None:
+            return                                        # not reachable yet: look again next tick
+        if t_i - now > 2.0:
+            return                                        # too early to commit: the estimate keeps improving
+        self.done_tracks.add(tr.id)
+        pid = self._match(tr)
+        p_i, v_i = tr.state_at(t_i)
+        yaw_c = self._roll_yaw(v_i, yaw0)                 # locked: a ball rolls straight
+        # how sure is the prediction at the intercept, along and across the heading (for the log)
+        Pxy = tr.cov_at(t_i + 0.36)                       # ~ when the jaw closes
+        s = float(np.linalg.norm(v_i[:2]))
+        u_ = v_i[:2] / s if s > 1e-3 else np.array([math.cos(yaw_c), math.sin(yaw_c)])
+        n_ = np.array([-u_[1], u_[0]])
+        self.commit_log.append({
+            "t": round(now, 3), "track": tr.id, "part": pid, "intercept_t": round(t_i, 3),
+            "intercept_mm": [round(float(x) * 1000) for x in p_i], "speed_mm_s": round(s * 1000),
+            "decel_mm_s2": round(-float(tr.x[6:8] @ u_) * 1000) if s > 1e-3 else None,
+            "stops_in_s": round(tr.stop_time(), 2) if tr.stop_time() < 99 else None,
+            "jaw_yaw_deg": round(math.degrees(_wrap(yaw_c, 2 * math.pi)), 1),
+            "sigma_along_mm": round(math.sqrt(float(u_ @ Pxy @ u_)) * 1000, 1),
+            "sigma_across_mm": round(math.sqrt(float(n_ @ Pxy @ n_)) * 1000, 1)})
+        self.status = f"Tracking the {pr.key}"
+        if pid:
+            self._pr[pid].err = {"at_commit": self._errors(tr, pid)}
+        self.q_ik = self.servo.q.copy()
+        yield self._joint_move(q_i, 0.9)
+        yield self._hold(max(0.0, t_i - self.eng.time - 0.03))     # early: wait over the spot
+
+        def follow(dz_fn, t0):
+            def tgt(t):
+                p, v = tr.state_at(t)
+                dz, vz = dz_fn(t - t0)
+                T = tool_frame(p + [0, 0, self._grasp_dz(pr) + dz], yaw_c, up=False)
+                return "T", T, np.r_[v[0], v[1], vz, 0, 0, 0]
+            return tgt
+        t0 = self.eng.time
+        yield follow(lambda s_: (hover, 0.0), t0), (lambda: self.eng.time >= t0 + 0.06)
+        t0 = self.eng.time
+        down = 0.26
+
+        def descend(s_):
+            k, dk = _min_jerk(s_ / down)
+            return hover * (1 - k), -hover * dk / down
+        yield follow(descend, t0), (lambda: self.eng.time >= t0 + down)
+        if pid:
+            self._pr[pid].err["at_grasp"] = self._errors(tr, pid)
+        self._close(pr.grip_width)
+        t0 = self.eng.time
+        yield follow(lambda s_: (0.0, 0.0), t0), (lambda: self.eng.time >= t0 + 0.12)
+        t0 = self.eng.time
+        lift = 0.3
+
+        def up(s_):
+            k, dk = _min_jerk(s_ / lift)
             return 0.15 * k, 0.15 * dk / lift
         yield follow(up, t0), (lambda: self.eng.time >= t0 + lift)
         yield from self._place(pid, pr)
@@ -1426,7 +1796,7 @@ class Episode:
         if self.up:
             c_off = -(self.gr.pad[1] / 2 + 0.012) + h / 2
         else:
-            c_off = h / 2 - min(self.gr.grip_depth, h * 0.45)
+            c_off = self._grasp_dz(pr)
         # tool pointing down: the part's bottom is (c_off + h/2) below the TCP; set it down 4 mm above the table
         z_place = self.table_top + 0.004 + h / 2 + c_off
         # ...but the fingertips mustn't touch the table (the catch gripper's reach past its TCP; a part held
@@ -1465,9 +1835,7 @@ class Episode:
             # caught facing up — braking after the catch may have taken the hand below the table top: rise
             # straight up well clear of the table first, then turn over on the way (a joint move from down
             # there sweeps the part through the table's edge and rips it out of the jaw)
-            lift = T_now.copy()
-            lift[2, 3] = max(T_now[2, 3] + 0.08, self.table_top + 0.40)
-            yield self._line(T_now, lift, max(0.25, (lift[2, 3] - T_now[2, 3]) / 0.7))
+            yield from self._rise(T_now, max(T_now[2, 3] + 0.08, self.table_top + 0.40), T_now[2, 3] + 0.08, speed=0.7)
         # a caught part is held only by the squeeze: turn it over more gently than a part picked from above
         yield self._joint_move(q_a, 0.6 if self.up else 0.9)
         down = tool_frame([slot[0], slot[1], z_place], yaw, up=False)
@@ -1476,21 +1844,21 @@ class Episode:
         gap = float(self.eng.data.qpos[self.eng._grip[self.rid]["finger_q"]].sum())
         self._open(gap + 0.025)                       # just clear of the part
         yield self._hold(0.15)
-        yield self._line(self._tcp(), above, 0.3)
+        T_rel = self._tcp()
+        yield from self._rise(T_rel, above[2, 3], T_rel[2, 3] + 0.05, speed=1.0)
         if self.up:
             # the way back turns the hand over again: do it well above the table, or the wrist sweeps
             # across the table top and knocks over what is standing there
-            high = above.copy()
-            high[2, 3] = max(above[2, 3], self.table_top + 0.45)
-            yield self._line(above, high, max(0.2, (high[2, 3] - above[2, 3]) / 0.7))
-        self._open()                                  # wide open again for the next one
+            yield from self._rise(above, max(above[2, 3], self.table_top + 0.45), above[2, 3], speed=1.0)
+        if self._tcp()[2, 3] > self.table_top + 0.25:
+            self._open()                              # wide open again for the next one — only clear of the table
         yield self._hold(0.2)
         # judged by where the part ends up: standing on the table near its spot
         from . import snapping
         r = self._pr[pid]
         c, _, yw, _ = self.truth(pid)
         bb = mujoco.mj_name2id(self.eng.model, mujoco.mjtObj.mjOBJ_BODY, pid)
-        on_table = (abs(self.eng.data.xmat[bb].reshape(3, 3)[2, 2]) > 0.95          # standing, not on its side
+        on_table = ((abs(self.eng.data.xmat[bb].reshape(3, 3)[2, 2]) > 0.95 or pr.shape == "sphere")  # standing
                     and abs(c[2] - (self.table_top + pr.size[2] / 2)) < 0.02
                     and snapping.contains(self.cell.get(self.task["table"]), c[:2])
                     and float(np.linalg.norm(c[:2] - slot[:2])) < 0.08)
@@ -1512,13 +1880,14 @@ class Episode:
             q_via = self._solve(T_via)
             if q_via is not None:
                 yield self._joint_move(q_via, 1.0)
+            self._open()                              # away from the table now: wide open for the next catch
         yield self._joint_move(self.q_ready, 1.0)
 
     def _tail(self) -> float:
         """How long after the last part enters it can still be in play."""
         if self.motion == "belt":
             return 3.5 / max(float(self.task.get("belt_speed", 0.2)), 0.05) + 2.0
-        return 4.0
+        return 8.0 if self.motion == "roll" else 4.0
 
     # ---- the loop
     def steps(self, max_s: float | None = None):
@@ -1582,6 +1951,13 @@ def task_from_cell(cell, rid: str | None, step: dict) -> dict:
     if missing:
         raise ValueError(f"{len(missing)} of its parts aren't in the cell any more")
     task["parts"] = [l["part"] for l in task["launches"]]
+    if motion == "roll":
+        surf = cell.objects.get(step.get("surface") or "")
+        if surf is None or surf.kind != "table":
+            raise ValueError("Choose the table the balls roll on")
+        task["surface"] = surf.id
+        from . import snapping
+        task["surface_top"] = snapping.top_z(surf)
     if motion == "belt":
         conv = cell.objects.get(step.get("conveyor") or "")
         if conv is None or conv.kind != "conveyor":
@@ -1601,7 +1977,7 @@ def check(cell, rid: str | None, step: dict) -> str | None:
     g = Gr.of_robot(cell.get(task["robot"]).params)
     if g.type != "jaw":
         return f"Picking moving parts uses a jaw gripper (the {g.title} is a {g.type} gripper)"
-    if task["motion"] != "belt" and g.look != "catch":
+    if task["motion"] not in ("belt", "roll") and g.look != "catch":
         return "Catching parts in the air needs the Catch gripper (it has a palm to land on)"
     widest = max(float(p["size"][1]) for p in task["products"])
     if widest > g.stroke - 0.02:
@@ -1665,7 +2041,15 @@ class Live:
         p, v = tr.state_at(t)
         d = {"track": tr.id, "product": tr.product.key, "in_flight": bool(tr.flying), "locked_on": tr.converged,
              "pos_mm": [round(float(x) * 1000) for x in p], "vel_mm_s": [round(float(x) * 1000) for x in v]}
-        if tr.product.period:
+        if isinstance(tr, RollTrack):
+            # a ball's orientation: its heading, and (rolling without slipping) its spin ω = |v| / r
+            # about the horizontal axis ẑ × v̂
+            s = float(np.linalg.norm(v[:2]))
+            d.update(heading_deg=round(math.degrees(math.atan2(v[1], v[0])), 1) if s > 0.02 else None,
+                     spin_deg_s=round(math.degrees(s / tr.radius), 1),
+                     decel_mm_s2=round(float(np.linalg.norm(tr.x[6:8])) * 1000),
+                     stops_in_s=round(tr.stop_time(), 2) if tr.stop_time() < 99 else None)
+        elif tr.product.period:
             yw, w = tr.yaw_at(t)
             d.update(yaw_deg=round(math.degrees(_wrap(yw, tr.product.period)), 1), spin_deg_s=round(math.degrees(w), 1))
         return d

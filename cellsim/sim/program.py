@@ -110,7 +110,8 @@ def make_step(stype: str, sid: str, **kw) -> dict:
     if stype == "track_pick":
         # picking parts that move (sim/tracking.py): what moves them and how they enter the cell
         step.update(motion=str(kw.get("motion") or "belt"), table=kw.get("table"), camera=kw.get("camera"),
-                    conveyor=kw.get("conveyor"), zone=kw.get("zone"), products=kw.get("products") or [],
+                    conveyor=kw.get("conveyor"), surface=kw.get("surface"), zone=kw.get("zone"),
+                    products=kw.get("products") or [],
                     launches=kw.get("launches") or [], noise_mm=float(kw.get("noise_mm", 1.5)),
                     seed=int(kw.get("seed", 0)))
         return step
@@ -206,7 +207,8 @@ def step_title(cell: Cell, step: dict) -> str:
         return f"Depalletize {pal.name}" if pal else "Depalletize"
     if t == "track_pick":
         return {"belt": "Pick off the moving belt", "fall": "Catch falling parts",
-                "throw": "Catch thrown parts"}.get(step.get("motion"), "Pick moving parts")
+                "throw": "Catch thrown parts", "roll": "Pick up rolling balls"}.get(step.get("motion"),
+                                                                                       "Pick moving parts")
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"
@@ -317,7 +319,8 @@ def track_summary(cell: Cell, step: dict) -> str:
     if why:
         return why
     n = len(step.get("launches") or [])
-    how = {"belt": "on a running belt", "fall": "falling", "throw": "thrown"}.get(step.get("motion"), "")
+    how = {"belt": "on a running belt", "fall": "falling", "throw": "thrown",
+           "roll": "rolling"}.get(step.get("motion"), "")
     return f"{n} parts {how} · seen by a static depth camera"
 
 

@@ -45,8 +45,9 @@ TEMPLATES: dict[str, Template] = {t.key: t for t in [
              (3, 5), "pick the {colour} {kind} and put it on the other table"),
     Template("depalletize", "Depalletize", "A 2–3 layer box stack that may get knocked over; clear it onto "
              "the outfeed (or restack the fallen boxes first)", (8, 24), "depalletize the boxes onto the conveyor"),
-    Template("moving", "Moving parts", "Parts on a running belt, falling, or thrown across the cell; a static depth "
-             "camera tracks them and the robot picks or catches each one (family = belt / fall / throw / mixed)",
+    Template("moving", "Moving parts", "Parts on a running belt, falling, thrown across the cell, or balls rolling on a "
+             "table; a static depth camera tracks them and the robot picks or catches each one "
+             "(family = belt / fall / throw / roll / mixed)",
              (4, 10), "pick or catch the moving parts and place them squared on the table"),
 ]}
 

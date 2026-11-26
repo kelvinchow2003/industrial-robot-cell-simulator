@@ -2,7 +2,8 @@
 Parts: the things robots pick (PLAN §4.3).
 
     box     carton / case            L×W×H, weight          box collision
-    bottle  bottle or can            Ø, height, weight      cylinder collision
+    bottle  bottle, can or ball      Ø, height, weight      cylinder collision (a ball: a sphere that rolls,
+                                                            with rolling resistance)
     tray    multi-pack: N×M bottles  in a tray or shrink-wrapped, as compound primitives
     bag     sack                     L×W×H, weight          soft-contact box with a pillow look
     mesh    imported CAD part        see ``cad_import.py``: primitive / hull / convex pieces
@@ -82,7 +83,10 @@ def normalize(kind: str, params: dict) -> dict:
         return params
     if "material" in params:
         params["material"] = check_material(params["material"])
-    if kind == "bottle":
+    if kind == "bottle" and params.get("shape") == "ball":
+        d = float(params.get("diameter", params.get("size", [0.08])[0]))
+        params["diameter"], params["size"] = d, [d, d, d]
+    elif kind == "bottle":
         if "diameter" in params:
             d = float(params["diameter"])
             size = list(params.get("size", [d, d, 0.25]))
@@ -129,8 +133,17 @@ def _f(v) -> str:
     return " ".join(f"{float(x):.6g}" for x in v)
 
 
+#: a ball's rolling resistance (m): resisting torque = this × normal force (MuJoCo condim 6)
+BALL_ROLLING = 0.001
+
+
 def contact_attrs(params: dict, kind: str) -> str:
     m = material(params, kind)
+    if kind == "bottle" and params.get("shape") == "ball":
+        # a ball rolls: condim 6 adds torsional and rolling friction, so it slows down as a real one does
+        # (without it MuJoCo's ball rolls on for ever). Its torsional friction is small (a point contact)
+        return (f'friction="{m["friction"]:.3g} 0.0005 {float(params.get("rolling", BALL_ROLLING)):.4g}" condim="6" '
+                f'solref="{m["timeconst"]:.3g} {m["damping"]:.3g}" conaffinity="3"')
     # conaffinity 3: parts touch the world (1) and the robot's links (2), which touch nothing else
     return (f'friction="{m["friction"]:.3g} 0.01 0.001" solref="{m["timeconst"]:.3g} {m["damping"]:.3g}" '
             'conaffinity="3"'
@@ -156,6 +169,12 @@ def geoms_xml(obj, mesh_assets: dict | None = None) -> str:
                 f'mass="{mass:.6g}" rgba="{rgba}" {con}/>')
     if k == "bottle":
         r = sx / 2
+        if p.get("shape") == "ball":
+            # a stripe round it shows it turning as it rolls
+            return (f'<geom name="{oid}/geom" type="sphere" size="{r:.6g}" pos="0 0 {r:.6g}" '
+                    f'mass="{mass:.6g}" rgba="{rgba}" {con}/>'
+                    f'<geom type="cylinder" size="{r*1.004:.6g} {r*0.12:.6g}" pos="0 0 {r:.6g}" euler="1.5708 0 0" '
+                    f'rgba="0.95 0.95 0.95 1" {VIS}/>')
         if p.get("shape", "bottle") == "can":
             return (f'<geom name="{oid}/geom" type="cylinder" size="{r:.6g} {sz/2:.6g}" pos="0 0 {sz/2:.6g}" '
                     f'mass="{mass:.6g}" rgba="{rgba}" {con}/>'

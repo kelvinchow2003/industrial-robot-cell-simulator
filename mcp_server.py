@@ -870,10 +870,12 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
     template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
     pallet, an outfeed conveyor, an overhead camera and a Depalletize card (mode and a knock-over
     chosen by the seed when recording datasets).
-    template='moving' (family 'belt', 'fall', 'throw' or 'mixed'): parts that MOVE — riding a free-running
-    belt at a random angle, dropped from a chute high above, or thrown across the cell — a UR10e with a
-    fast jaw (belt) or the Catch gripper (in the air), a static overhead depth camera and a moving-parts
-    card. The robot estimates each part's position, velocity, yaw and spin from the depth images alone,
+    template='moving' (family 'belt', 'fall', 'throw', 'roll' or 'mixed'): parts that MOVE — riding a
+    free-running belt at a random angle, dropped from a chute high above, thrown across the cell, or balls
+    rolled along a table that slow down and stop (rolling resistance) — a UR10e with a fast jaw (belt, roll)
+    or the Catch gripper (in the air), a static overhead depth camera and a moving-parts card. Balls are
+    found by fitting a sphere to the depth points and tracked with a constant-acceleration Kalman filter;
+    the jaw closes along the ball's heading, moving with it ('mixed' never picks 'roll'). The robot estimates each part's position, velocity, yaw and spin from the depth images alone,
     intercepts it within its joint limits and places it squared on the table; MuJoCo contact physics
     decides if the grip holds. run_program runs it; moving_status shows what the robot believes.
     The same template + seed always gives the same scene. run_program plays it; render_view or
