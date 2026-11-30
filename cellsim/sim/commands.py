@@ -95,6 +95,8 @@ class RandomScene(Command):
     seed: int = 0
     family: str = "mixed"
     grasp_noise_mm: float = 0.0
+    camera: str = "overhead"                 # template "moving": the tracking camera, "overhead" or "base"
+    rolling: str = "ball"                    # family "roll": what is rolled, "ball" or "bottle"
     _before: dict | None = None
     _after: dict | None = None
     _task: dict | None = None
@@ -104,7 +106,8 @@ class RandomScene(Command):
         self._before = cell.to_dict()
         if self._after is None:
             try:
-                sc = scenes.build(self.template, int(self.seed), self.family, float(self.grasp_noise_mm))
+                sc = scenes.build(self.template, int(self.seed), self.family, float(self.grasp_noise_mm),
+                                  camera=str(self.camera), rolling=str(self.rolling))
             except (ValueError, KeyError) as e:
                 raise CommandError(str(e.args[0]) if e.args else str(e)) from None
             self._after, self._task = sc.cell.to_dict(), sc.task

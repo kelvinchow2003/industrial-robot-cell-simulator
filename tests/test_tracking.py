@@ -203,6 +203,28 @@ def test_roll_track_learns_the_deceleration_and_predicts_where_it_stops():
     assert np.linalg.norm(ve) == 0 and np.linalg.norm(pe - rest) < 0.12
 
 
+def test_a_camera_on_the_robot_base_sees_the_rolling_ball():
+    """The tracking camera on a mast fixed to the robot's pedestal (no gantry): it looks out over the table at
+    an angle, sees the ball from where it's launched, and the sphere fit still finds its centre."""
+    sc = TR.build(100, "roll", count=1, camera="base")
+    cam = sc.cell.get(sc.task["camera"])
+    ped = next(o for o in sc.cell.objects.values() if o.kind == "pedestal")
+    assert np.hypot(*(np.array(cam.pose.pos[:2]) - ped.pose.pos[:2])) < 0.25 and sc.task["camera_mount"] == "base"
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    ep.eng.step(l["t"] + 0.05, control=ep._control)
+    errs = []
+    while ep.eng.time < l["t"] + 2.0:
+        ep.eng.step(1 / 60, control=ep._control)
+        dets = ep.percep.frame()
+        c = ep.truth(l["part"])[0]
+        if dets:
+            errs.append(min(np.linalg.norm(d.centre - c) for d in dets))
+    assert len(errs) > 80 and np.median(errs) < 0.004            # (of ~117 frames: the arm hides it in some)
+    assert TR.build(100, "roll", count=1).task["camera_mount"] == "overhead"     # the default is unchanged
+
+
 def test_picks_up_rolling_balls():
     res = TR.run(0, "roll", count=2)
     assert res.placed >= 1, res.to_dict()
@@ -226,3 +248,49 @@ def test_api_and_mcp_methods():
     assert live["motion"] == "fall"
     for tr in live["tracks"]:
         assert set(tr) >= {"pos_mm", "vel_mm_s", "in_flight", "locked_on"}
+
+
+def test_a_bottle_rolls_on_its_side_and_slows_as_the_physics_says():
+    """A full bottle rolled on its side is a solid cylinder: it rolls straight and slows at a = 2/3·μ_r·g/r."""
+    sc = TR.build(0, "roll", count=1, rolling="bottle")
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    r = sc.cell.get(l["part"]).params["size"][0] / 2
+    ep.eng.step(l["t"] + 0.2, control=ep._control)
+    (c1, v1, _, _), t1 = ep.truth(l["part"]), ep.eng.time
+    ep.eng.step(1.0, control=ep._control)
+    (c2, v2, _, _), t2 = ep.truth(l["part"]), ep.eng.time
+    a = (np.linalg.norm(v1[:2]) - np.linalg.norm(v2[:2])) / (t2 - t1)
+    assert abs(a - TR.roll_decel(l["mu_roll"], r, "bottle")) < 0.03
+    turn = math.degrees(abs(math.atan2(v2[1], v2[0]) - math.atan2(v1[1], v1[0])))
+    assert turn < 2.0                                               # straight
+    assert abs(c2[2] - (sc.task["surface_top"] + r)) < 0.003        # on its side, on the table
+
+
+def test_lying_bottle_fit_finds_axis_centre_and_product():
+    """Depth points on the visible half of a lying bottle (body + narrower neck): the axis from the blob's long
+    direction, the axis line from a known-radius circle fit on the body's top, the centre of mass from the base end."""
+    rng = np.random.default_rng(3)
+    r, L = 0.033, 0.205
+    ax = np.array([math.cos(0.4), math.sin(0.4), 0.0])
+    n = np.array([-ax[1], ax[0], 0.0])
+    c = np.array([0.9, -0.2, 0.75 + r])
+    pts = []
+    for s in np.arange(-L / 2, L / 2, 0.004):
+        rr = r if s < -L / 2 + 0.68 * L else 0.012               # body, then a thin neck
+        for th in np.linspace(-1.2, 1.2, 14):
+            pts.append(c + ax * s + n * rr * math.sin(th) + [0, 0, rr * math.cos(th) - (r - rr) * 0])
+    pw = np.array(pts) + rng.normal(0, 0.0015, (len(pts), 3))
+    prods = [TR.Product("water", "bottle", (0.066, 0.066, 0.205), 0.5, (0, 0, 1)),
+             TR.Product("juice", "bottle", (0.081, 0.081, 0.26), 1.0, (1, 0.5, 0))]
+    ce, pr, axe = TR._lying_bottle(pw, prods, [(0.75, None)])
+    assert pr.key == "water"
+    com = c + ax * (-L / 2 + TR.BOTTLE_BODY / 2 * L)          # the body's middle: the centre of mass
+    assert np.linalg.norm(ce - com) < 0.006
+    assert abs(abs(float(axe @ ax)) - 1) < 1e-3
+
+
+def test_picks_up_rolling_bottles():
+    res = TR.run(0, "roll", count=2, rolling="bottle")
+    assert res.placed >= 1, res.to_dict()

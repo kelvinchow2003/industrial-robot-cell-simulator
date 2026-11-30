@@ -864,7 +864,7 @@ def list_scene_templates() -> dict:
 
 @server.tool()
 def load_random_scene(template: str = "pick_place", seed: int = 0, family: str = "mixed",
-                      grasp_noise_mm: float = 0) -> dict:
+                      grasp_noise_mm: float = 0, camera: str = "overhead", rolling: str = "ball") -> dict:
     """Replace the cell with one random training scene (undoable): a UR10e with a contact-mode gripper,
     parts on a table, a second table, a table camera, a wrist camera and the teacher's pick & place.
     template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
@@ -878,10 +878,15 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
     the jaw closes along the ball's heading, moving with it ('mixed' never picks 'roll'). The robot estimates each part's position, velocity, yaw and spin from the depth images alone,
     intercepts it within its joint limits and places it squared on the table; MuJoCo contact physics
     decides if the grip holds. run_program runs it; moving_status shows what the robot believes.
+    camera (template='moving'): 'overhead' (on a gantry, looking straight down; the default) or 'base' (on a
+    mast fixed to the robot's pedestal, looking out over the work at an angle; the arm can hide parts).
+    rolling (family='roll'): 'ball' (the default) or 'bottle' — PET bottles rolled on their side; the camera
+    finds each one's axis and centre, the jaw closes across it, and it is laid down squared on the table.
     The same template + seed always gives the same scene. run_program plays it; render_view or
     get_camera_image shows it."""
     return _call("execute", command="random_scene",
-                 args={"template": template, "seed": seed, "family": family, "grasp_noise_mm": grasp_noise_mm})
+                 args={"template": template, "seed": seed, "family": family, "grasp_noise_mm": grasp_noise_mm,
+                       "camera": camera, "rolling": rolling})
 
 
 @server.tool()

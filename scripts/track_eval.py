@@ -108,6 +108,10 @@ def main() -> None:
     ap.add_argument("--seeds", default="0-2")
     ap.add_argument("--count", type=int, default=None)
     ap.add_argument("--noise", type=float, default=1.5, help="depth noise (mm)")
+    ap.add_argument("--camera", default="overhead", choices=("overhead", "base"),
+                    help="tracking camera: on a gantry overhead, or on a mast fixed to the robot base")
+    ap.add_argument("--rolling", default="ball", choices=("ball", "bottle"),
+                    help="roll: what is rolled along the table")
     ap.add_argument("--video", action="store_true")
     ap.add_argument("--out", default=os.path.join(os.environ.get("TEMP", "."), "cellsim_track_eval"))
     a = ap.parse_args()
@@ -115,8 +119,8 @@ def main() -> None:
     rows = []
     for seed in _seeds(a.seeds):
         t0 = time.perf_counter()
-        sc = TR.build(seed, a.motion, a.count)
-        rec = Recorder(os.path.join(a.out, f"{a.motion}_{seed}.mp4")) if a.video else None
+        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling)
+        rec = Recorder(os.path.join(a.out, f"{a.motion}_{a.rolling + '_' if a.motion == 'roll' else ''}{a.camera}_{seed}.mp4")) if a.video else None
         ep = TR.Episode(sc, noise_mm=a.noise, on_frame=None)
         if rec is not None:
             orig = ep._control

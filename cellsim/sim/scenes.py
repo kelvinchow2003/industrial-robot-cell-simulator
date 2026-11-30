@@ -95,14 +95,17 @@ def check(template: str, family: str) -> None:
         raise ValueError(f"Unknown part family '{family}'. Families: mixed, {', '.join(FAMILIES)}")
 
 
-def build(template: str = "pick_place", seed: int = 0, family: str = "mixed", grasp_noise_mm: float = 0.0) -> Scene:
+def build(template: str = "pick_place", seed: int = 0, family: str = "mixed", grasp_noise_mm: float = 0.0,
+          camera: str = "overhead", rolling: str = "ball") -> Scene:
     """A random scene for ``template`` from ``seed`` (``family`` = "mixed" picks one per seed).
     ``grasp_noise_mm`` shifts the planned grasp off the part's centre (σ, mm): some grasps then
-    miss or slip — the failures a model learns from."""
+    miss or slip — the failures a model learns from. ``camera`` (template "moving" only): the tracking
+    camera "overhead" (a gantry) or "base" (a mast on the robot's pedestal); ``rolling`` (family "roll"):
+    what is rolled, "ball" or "bottle" (on its side)."""
     check(template, family)
     if template == "moving":                         # its own scene (sim/tracking.py)
         from . import tracking
-        return tracking.build(seed, None if family == "mixed" else family)
+        return tracking.build(seed, None if family == "mixed" else family, camera=camera, rolling=rolling)
     if template == "depalletize":                    # its own scene (sim/depal.py)
         from . import depal
         return depal.build(seed)

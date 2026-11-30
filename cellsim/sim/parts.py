@@ -139,9 +139,10 @@ BALL_ROLLING = 0.001
 
 def contact_attrs(params: dict, kind: str) -> str:
     m = material(params, kind)
-    if kind == "bottle" and params.get("shape") == "ball":
-        # a ball rolls: condim 6 adds torsional and rolling friction, so it slows down as a real one does
-        # (without it MuJoCo's ball rolls on for ever). Its torsional friction is small (a point contact)
+    if kind == "bottle" and (params.get("shape") == "ball" or "rolling" in params):
+        # a ball (or a bottle / can given a rolling resistance — rolled on its side) rolls: condim 6 adds
+        # torsional and rolling friction, so it slows down as a real one does (without it MuJoCo's ball rolls
+        # on for ever). Its torsional friction is small (a point or line contact)
         return (f'friction="{m["friction"]:.3g} 0.0005 {float(params.get("rolling", BALL_ROLLING)):.4g}" condim="6" '
                 f'solref="{m["timeconst"]:.3g} {m["damping"]:.3g}" conaffinity="3"')
     # conaffinity 3: parts touch the world (1) and the robot's links (2), which touch nothing else

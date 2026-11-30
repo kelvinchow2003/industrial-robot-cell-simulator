@@ -154,6 +154,8 @@ class MainWindow(QMainWindow):
         self.program_panel.block_requested.connect(self._on_block)
         self.strip.block_requested.connect(self._on_block)
         self.runbar.play_toggled.connect(self._toggle_play)
+        self.runbar.camera_requested.connect(self.show_tracking_camera)
+        self.tracking_view = None
         self.viewport.cad_dropped.connect(self.import_cad)
         for w in (self.program_panel, self.strip, self.program_inspector):
             w.status.connect(self._hint)
@@ -528,6 +530,14 @@ class MainWindow(QMainWindow):
         self._hint(f"AI pick: {res['summary']}" + (f"  ·  ⚠ {sp.reason}" if sp is not None and sp.level != "ok"
                                                     else "  ·  press ▶ in Run mode to watch it"))
         return res["step"]
+
+    def show_tracking_camera(self) -> None:
+        """The moving-parts card's tracking camera, live, in a small window of its own."""
+        from .ui.tracking_view import TrackingView
+        if self.tracking_view is None:
+            self.tracking_view = TrackingView(self.session, self)
+        self.tracking_view.show()
+        self.tracking_view.raise_()
 
     def preview_scene(self, template: str, seed: int, family: str = "mixed") -> dict | None:
         """Load one random training scene into the 3D view (undoable)."""

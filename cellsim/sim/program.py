@@ -206,9 +206,11 @@ def step_title(cell: Cell, step: dict) -> str:
         pal = cell.objects.get(step.get("pallet") or "")
         return f"Depalletize {pal.name}" if pal else "Depalletize"
     if t == "track_pick":
+        rolled = ("bottles" if any(p.get("shape") == "bottle" for p in step.get("products") or [])
+                  else "balls")
         return {"belt": "Pick off the moving belt", "fall": "Catch falling parts",
-                "throw": "Catch thrown parts", "roll": "Pick up rolling balls"}.get(step.get("motion"),
-                                                                                       "Pick moving parts")
+                "throw": "Catch thrown parts", "roll": f"Pick up rolling {rolled}"}.get(step.get("motion"),
+                                                                                         "Pick moving parts")
     ref = cell.objects.get(step.get("ref") or "")
     if t == "move":
         return f"Waypoint · {ref.name}" if ref else "Waypoint"

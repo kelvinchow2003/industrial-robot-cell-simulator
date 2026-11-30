@@ -106,6 +106,7 @@ class Timeline(QWidget):
 
 class RunBar(QFrame):
     play_toggled = Signal()
+    camera_requested = Signal()
 
     def __init__(self, session, parent=None):
         super().__init__(parent, objectName="bottom")
@@ -146,6 +147,12 @@ class RunBar(QFrame):
         self.knock.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.knock.clicked.connect(self._knock)
         row.addWidget(self.knock)
+        self.cam = QPushButton("👁  Tracking camera", objectName="ghost")
+        self.cam.setToolTip("Watch the tracking camera live: what it sees and what the robot believes about each part")
+        self.cam.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cam.clicked.connect(self.camera_requested.emit)
+        self.cam.setVisible(False)
+        row.addWidget(self.cam)
         row.addSpacing(10)
         self.time = QLabel("0.00 s", objectName="hud")
         self.time.setMinimumWidth(130)
@@ -211,6 +218,7 @@ class RunBar(QFrame):
             self.timeline.update()
             return
         tcard = s.track_card()
+        self.cam.setVisible(tcard is not None)
         if tcard is not None:                      # moving parts: decided from the camera as they move
             self.time.setText(f"t {s.run_time:.1f} s")
             if s.live is not None:

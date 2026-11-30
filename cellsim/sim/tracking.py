@@ -70,6 +70,17 @@ ROLL_MU = (0.0008, 0.0016)
 #: roll: white-noise jerk of the constant-acceleration Kalman filter (m/s³) along the ball's heading and
 #: across it: rolling resistance acts along the heading (and stops it suddenly); sideways a ball rolls straight
 ROLL_JERK = (0.2, 0.05)
+#: roll: commit to a ball only once its predicted position when the jaw closes is this sure (1σ, m) along and
+#: across its heading — unless waiting ROLL_COMMIT_WAIT (s) more would let it roll off the table. Commits made
+#: ~0.5 s after launch (σ ≈ 20 mm) knocked the ball and cost a chase; good picks were at σ ≈ 3–12 mm.
+ROLL_COMMIT_SIGMA = (0.015, 0.010)
+ROLL_COMMIT_WAIT = 0.8
+#: camera on the robot base: (mast offset from the pedestal centre x-y (m), lens height (m), aim point, vertical
+#: fov (deg)) per motion
+BASE_CAMERA = {"roll": ((-0.15, 0.0), 1.75, (0.9, -0.35, 0.75), 70.0),
+               "default": ((-0.15, 0.0), 1.75, (0.8, 0.0, 0.8), 70.0)}
+#: a bottle's body (full diameter) is this share of its length from the base (parts.py); its mass is there
+BOTTLE_BODY = 0.68
 LATENCY = 0.020                  # camera exposure + processing: a frame reaches the robot this late (s)
 
 
@@ -78,7 +89,7 @@ LATENCY = 0.020                  # camera exposure + processing: a frame reaches
 class Product:
     """A product the line handles. Real cells know their SKUs; the camera tells which one it sees."""
     key: str
-    shape: str                   # box | cylinder
+    shape: str                   # box | cylinder | sphere | bottle (a bottle rolled on its side: Ø, Ø, length)
     size: tuple[float, float, float]     # box: L ≥ W, H ; cylinder: Ø, Ø, H
     mass: float
     colour: tuple[float, float, float]
@@ -89,15 +100,32 @@ class Product:
         return float(self.size[1])
 
     @property
+    def rest_half(self) -> float:
+        """Its centre's height above what it rests on (a ball, or a bottle lying on its side: the radius)."""
+        return float(self.size[0] / 2 if self.shape in ("sphere", "bottle") else self.size[2] / 2)
+
+    @property
+    def rolls(self) -> bool:
+        return self.shape in ("sphere", "bottle")
+
+    @property
     def period(self) -> float:
         """Yaw symmetry: a rectangle repeats every 180°, a square every 90°, a cylinder always."""
+        if self.shape == "bottle":
+            return math.pi                       # lying on its side: its axis' direction, either way round
         if self.shape in ("cylinder", "sphere"):
             return 0.0
         return math.pi / 2 if abs(self.size[0] - self.size[1]) < 0.008 else math.pi
 
 
-def _catalogue(rng: np.random.Generator, motion: str) -> list[Product]:
+def _catalogue(rng: np.random.Generator, motion: str, rolling: str = "ball") -> list[Product]:
     u = rng.uniform
+    if motion == "roll" and rolling == "bottle":
+        # two PET bottles (full), rolled on their side: the camera tells them apart by length and radius
+        return [Product("water", "bottle", (u(0.062, 0.068),) * 2 + (u(0.20, 0.215),), u(0.50, 0.56),
+                        (0.55, 0.78, 0.92)),
+                Product("juice", "bottle", (u(0.078, 0.084),) * 2 + (u(0.25, 0.27),), u(0.95, 1.10),
+                        (0.95, 0.62, 0.15))]
     if motion == "roll":                         # two ball sizes: the camera tells them apart by radius
         d1, d2 = u(0.074, 0.080), u(0.090, 0.096)
         return [Product("ball", "sphere", (d1, d1, d1), u(0.06, 0.15), (0.90, 0.75, 0.10)),
@@ -117,9 +145,13 @@ def _catalogue(rng: np.random.Generator, motion: str) -> list[Product]:
 
 
 # --------------------------------------------------------------------------- the scene
-def build(seed: int = 0, motion: str | None = None, count: int | None = None):
-    """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw) overrides the
-    seed's choice."""
+def build(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
+          rolling: str = "ball"):
+    """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw / roll) overrides the
+    seed's choice. ``camera``: "overhead" (on a gantry above the work, looking straight down) or "base"
+    (on a mast fixed to the robot's pedestal, looking out over the work at an angle — no gantry; it stays
+    put because the base does). The camera choice doesn't change the scene's random draws. ``rolling`` (roll
+    only): what is rolled along the table, "ball" or "bottle" (on its side)."""
     from .cell import Cell
     from .commands import CommandStack
     from .scenes import Scene
@@ -128,6 +160,8 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
     motion = motion or str(rng.choice(("belt", "fall", "throw")))     # (mixed: the seeds made before "roll")
     if motion not in MOTIONS:
         raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
+    if rolling not in ("ball", "bottle"):
+        raise ValueError("rolling must be 'ball' or 'bottle'")
     cell = Cell(name=f"Moving parts ({motion}) · seed {seed}")
     run = CommandStack(cell).run
     ped = run("add_object", {"item": "pedestal_low"})["id"]
@@ -135,7 +169,12 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
     run("mount_gripper", {"robot": rob, "gripper": "jaw" if motion in ("belt", "roll") else "catch_jaw",
                           "mode": "contact"})
     # the table the parts go on: beside the belt, or close to the catch zone (a short swing)
-    if motion == "roll":                     # beside the long table the balls roll along
+    if motion == "roll" and rolling == "bottle":
+        # bottles are laid down side by side: a bigger place table, nearer the robot (clear of its pedestal and
+        # of the rolling table, which starts at x = 0.55)
+        table = run("add_object", {"item": "table", "object_name": "Place table", "pos": [-0.3, -0.8, 0],
+                                   "params": {"size": [1.6, 1.0, 0.75]}})["id"]
+    elif motion == "roll":                   # beside the long table the balls roll along
         table = run("add_object", {"item": "table", "object_name": "Place table", "pos": [-0.12, -0.95, 0]})["id"]
     else:
         table = run("add_object", {"item": "table", "object_name": "Place table",
@@ -143,14 +182,16 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
                                    "rpy": [0, 0, math.pi / 2]})["id"]
     # parts wait on a buffer table well away from the robot (the feeder takes them from there)
     buf = run("add_object", {"item": "table", "object_name": "Part buffer", "pos": [-1.6, 1.6, 0]})["id"]
-    products = _catalogue(rng, motion)
+    products = _catalogue(rng, motion, rolling)
     n = int(count or (8 if motion == "belt" else 6))
     if motion == "roll":
         # each ball's own rolling resistance (the robot doesn't know it)
         mus = {pr.key: [round(float(u(*ROLL_MU)), 5) for _ in range(n)] for pr in products}
 
     task = {"template": "moving", "seed": int(seed), "motion": motion, "robot": rob, "table": table,
-            "instruction": INSTRUCTIONS[motion], "products": [p.__dict__ | {"size": list(p.size), "colour": list(p.colour)}
+            "instruction": (INSTRUCTIONS[motion] if not (motion == "roll" and rolling == "bottle") else
+                            "pick up the rolling bottles and lay them down on the table"),
+            "rolling": rolling if motion == "roll" else None, "products": [p.__dict__ | {"size": list(p.size), "colour": list(p.colour)}
                                                               for p in products]}
     if motion == "belt":
         speed = round(u(0.15, 0.32), 3)
@@ -174,10 +215,22 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
             cam_xy, cam_h, fov = (float(centre[0]) + u(-0.1, 0.1), float(centre[1]) + u(-0.1, 0.1)), 3.3, 62.0 + u(-3, 3)
         else:
             cam_xy, cam_h, fov = (1.35 + u(-0.05, 0.05), u(-0.1, 0.1)), 3.3, 66.0 + u(-2, 2)
-    cam = run("add_object", {"item": "overhead_camera", "object_name": "Tracking camera",
-                             "pos": [float(cam_xy[0]), float(cam_xy[1]), 0],
-                             "params": {"mount_height": float(cam_h), "fov": float(fov)}})["id"]
+    if camera == "base":
+        # a mast on the pedestal's back corner, above the shoulder, aimed down the work area
+        base = np.array(cell.get(ped).pose.pos, float)
+        mast_xy, mast_h, aim, fov = BASE_CAMERA[motion if motion in BASE_CAMERA else "default"]
+        cam = run("add_object", {"item": "side_camera", "object_name": "Tracking camera (on the robot base)",
+                                 "pos": [float(base[0] + mast_xy[0]), float(base[1] + mast_xy[1]), 0],
+                                 "params": {"mount_height": float(mast_h), "fov": float(fov),
+                                            "aim": [float(v) for v in aim]}})["id"]
+    elif camera == "overhead":
+        cam = run("add_object", {"item": "overhead_camera", "object_name": "Tracking camera",
+                                 "pos": [float(cam_xy[0]), float(cam_xy[1]), 0],
+                                 "params": {"mount_height": float(cam_h), "fov": float(fov)}})["id"]
+    else:
+        raise ValueError("camera must be 'overhead' or 'base'")
     task["camera"] = cam
+    task["camera_mount"] = camera
     cell.lighting = {"key": round(u(0.7, 1.3), 3), "fill": round(u(0.6, 1.4), 3), "ambient": round(u(0.8, 1.2), 3),
                      "azimuth": round(u(-1.2, 1.2), 3), "tint": [1.0, 1.0, 1.0]}
 
@@ -194,6 +247,9 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None):
         if pr.shape == "sphere":
             item = "ball"
             params.update(diameter=pr.size[0], shape="ball", material="rubber", rolling=mus[pr.key][k])
+        elif pr.shape == "bottle":
+            item = "bottle"
+            params.update(diameter=pr.size[0], shape="bottle", material="PET", rolling=mus[pr.key][k])
         elif pr.shape == "cylinder":
             item = "can"
             params.update(diameter=pr.size[0], shape="can", material="aluminium")
@@ -223,10 +279,11 @@ def _yaw_quat(yaw: float, tilt: tuple[float, float] = (0.0, 0.0)) -> list[float]
     return [float(v) for v in q]
 
 
-def roll_decel(mu: float, r: float) -> float:
-    """Deceleration (m/s²) of a solid ball rolling without slipping against rolling resistance μ_r (m):
-    m·a = -F,  I·α = F·r - μ_r·m·g,  a = r·α,  I = 2/5·m·r²   →   a = 5/7 · μ_r·g / r."""
-    return 5.0 / 7.0 * mu * G / r
+def roll_decel(mu: float, r: float, shape: str = "sphere") -> float:
+    """Deceleration (m/s²) of a solid body rolling without slipping against rolling resistance μ_r (m):
+    m·a = -F,  I·α = F·r - μ_r·m·g,  a = r·α   →   a = μ_r·g / (r·(1 + I/(m r²))):
+    a ball (I = 2/5·m·r²) 5/7 · μ_r·g / r, a full bottle on its side (a solid cylinder, I = 1/2·m·r²) 2/3 · μ_r·g / r."""
+    return (2.0 / 3.0 if shape == "bottle" else 5.0 / 7.0) * mu * G / r
 
 
 def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | None = None) -> dict:
@@ -236,11 +293,13 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
         # rolled from the far end of the table, towards (and maybe past) the robot, at an angle;
         # it comes to rest after d = v²/(2a) — somewhere in, or beyond, the robot's reach
         r = pr.size[0] / 2
-        a = roll_decel(float(mu), r)
+        a = roll_decel(float(mu), r, pr.shape)
         d = u(1.15, 1.9)
         v = math.sqrt(2 * a * d)
-        x0 = 0.9 + u(-0.15, 0.15)
-        x_end = 0.9 + u(-0.2, 0.2)                       # stays on the 0.7 m wide table
+        bottle = pr.shape == "bottle"
+        # (a bottle lies across the table, as long as it is: keep it further in from the edges)
+        x0 = 0.9 + u(-0.15, 0.15) * (0.4 if bottle else 1.0)
+        x_end = 0.9 + u(-0.2, 0.2) * (0.4 if bottle else 1.0)     # stays on the 0.7 m wide table
         y0 = -1.25
         ang = math.atan2(x_end - x0, d)                  # heading off +y (rad)
         vel = np.array([math.sin(ang), math.cos(ang), 0.0]) * v
@@ -248,6 +307,18 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
         # the free joint's velocity is that of the body origin — the ball's bottom, the contact point, which
         # is at rest when rolling: v_o = v - ω × (r ẑ) = 0 ("vel" stays the centre's, for reading)
         v_o = vel - np.cross(spin, [0.0, 0.0, r])
+        if bottle:
+            # lying on its side, its axis across the way it rolls (either end first); the body's origin is the
+            # middle of its base, ON the axis — which moves at the centre's speed: v_o = v
+            ax = np.cross([0.0, 0.0, 1.0], vel / v) * (1.0 if u() < 0.5 else -1.0)
+            R = np.column_stack([np.cross(vel / v, ax), vel / v, ax])      # body z = the bottle's axis
+            R[:, 0] = np.cross(R[:, 1], R[:, 2])
+            q = np.zeros(4)
+            mujoco.mju_mat2Quat(q, R.flatten())
+            pos = np.array([x0, y0, float(task["surface_top"]) + r + 0.0005]) - ax * pr.size[2] / 2
+            return {"t": round(t, 3), "pos": [float(x) for x in pos], "quat": [float(x) for x in q],
+                    "vel": [float(x) for x in vel], "spin": [float(x) for x in spin],
+                    "origin_vel": [float(x) for x in vel], "mu_roll": float(mu)}
         return {"t": round(t, 3), "pos": [float(x0), y0, float(task["surface_top"]) + 0.0005],
                 "quat": [1.0, 0.0, 0.0, 0.0], "vel": [float(x) for x in vel], "spin": [float(x) for x in spin],
                 "origin_vel": [float(x) for x in v_o], "mu_roll": float(mu)}
@@ -311,7 +382,8 @@ class Perception:
             b = int(m.geom_bodyid[g])
             while b > 0 and m.body_parentid[b] > 0:
                 b = int(m.body_parentid[b])
-            if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or "") in robots:
+            # the robot's bodies are "<robot id>/<link>" (its root is "<robot id>/base", not "<robot id>")
+            if (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or "").split("/")[0] in robots:
                 self.robot_geom[g] = True
         f = (self.h / 2) / math.tan(math.radians(float(m.cam_fovy[self.cid])) / 2)
         self.K = np.array([[f, 0, self.w / 2], [0, f, self.h / 2], [0, 0, 1.0]])
@@ -322,6 +394,7 @@ class Perception:
         self.supports: list[tuple] = []          # (top z, object) surfaces parts may rest on (set by the episode)
         self.last_depth: np.ndarray | None = None
         self.last_fg: np.ndarray | None = None
+        self.last_robot: np.ndarray | None = None
 
     def _render(self):
         from . import vision
@@ -369,8 +442,12 @@ class Perception:
             bg[unknown] = depth[unknown]
         rob = ndimage.binary_dilation(robot, iterations=2)
         fg = (bg - depth > FG_THRESH) & ~rob
+        # where a part may be cut off: next to the robot (it hides what is behind it) or the image's edge
+        cut = ndimage.binary_dilation(rob, iterations=3)
+        cut[:2, :] = cut[-2:, :] = True
+        cut[:, :2] = cut[:, -2:] = True
         fg = ndimage.binary_opening(fg, iterations=1)
-        self.last_depth, self.last_fg = depth, fg
+        self.last_depth, self.last_fg, self.last_robot = depth, fg, rob
         lab, n = ndimage.label(fg)
         out = []
         if n == 0:
@@ -386,13 +463,21 @@ class Perception:
             z = depth[v, u].astype(float)
             pc = np.column_stack([self._rx[v, u] * z, self._ry[v, u] * z, -z])
             pw = pc @ Tc[:3, :3].T + Tc[:3, 3]
-            det = self._measure(t, pw)
+            det = self._measure(t, pw, cut[v, u])
             if det is not None:
                 out.append(det)
         return out
 
-    def _measure(self, t: float, pw: np.ndarray) -> Detection | None:
+    def _measure(self, t: float, pw: np.ndarray, cut: np.ndarray | None = None) -> Detection | None:
         """Top face of a blob → centre, yaw, product (a ball: a sphere fitted to the blob → centre)."""
+        bottles = [p for p in self.products if p.shape == "bottle"]
+        if bottles:
+            hit = _lying_bottle(pw, bottles, self.supports, cut)
+            if hit is None:
+                return None
+            c, pr, axis = hit
+            yaw = _wrap(math.atan2(axis[1], axis[0]), math.pi)     # the axis' direction: tracked like a box's yaw
+            return Detection(t, c, yaw, pr.key, float(c[2] + pr.size[0] / 2), len(pw), 0.0)
         balls = [p for p in self.products if p.shape == "sphere"]
         if balls:
             hit = _ball(pw, balls)
@@ -498,6 +583,93 @@ def _ball(pw: np.ndarray, balls: list[Product]):
     if rms > 0.004 or abs(R - pr.size[0] / 2) > 0.012:
         return None
     return c, pr
+
+
+def fit_circle_r(q: np.ndarray, c0: np.ndarray, r: float, iters: int = 8) -> tuple[np.ndarray, float]:
+    """2-D circle with the radius KNOWN through points q (N×2): Gauss-Newton on Σ (|q_i - c| - r)².
+    Returns (centre, RMS residual)."""
+    c = np.asarray(c0, float).copy()
+    for _ in range(iters):
+        d = q - c
+        n = np.maximum(np.linalg.norm(d, axis=1), 1e-9)
+        J = -d / n[:, None]
+        dc, *_ = np.linalg.lstsq(J, -(n - r), rcond=None)
+        c = c + dc
+        if np.linalg.norm(dc) < 1e-5:
+            break
+    return c, float(np.sqrt(np.mean((np.linalg.norm(q - c, axis=1) - r) ** 2)))
+
+
+def _lying_bottle(pw: np.ndarray, bottles: list[Product], supports: list[tuple], cut: np.ndarray | None = None):
+    """Is this blob a bottle lying on its side? (centre, product, axis) or None.
+
+    * Its **axis** is the blob's long direction in x-y (principal component): a lying bottle is a long
+      Ø × L strip seen from any angle.
+    * The **axis line** comes from the body's cross-section: the points along the top of the body, seen
+      along the axis, lie on a circle of the bottle's radius — a known-radius circle fit (with one pass of
+      outlier rejection) gives the axis position across and its height. Only the top of the body is used:
+      the shoulder, neck and cap sit lower.
+    * Along the axis: that strip ends sharply at the **base** (a flat end) and well short of the cap (the
+      shoulder). So the base is the strip's end nearer the blob's end — sharper than the blob's extent, whose
+      cap end is a few noisy pixels. The point returned is the middle of the body (the centre of mass).
+      An end that is **cut off** (``cut``: its pixels border the robot, which hides what is behind it, or the
+      image's edge) isn't trusted: then the other end gives the centre, and with both cut off, nothing does.
+    * Which bottle: radius and length, against the catalogue."""
+    if len(pw) < 30:
+        return None
+    xy = pw[:, :2]
+    m = xy.mean(0)
+    w, V = np.linalg.eigh(np.cov((xy - m).T))
+    a2 = V[:, 1]                                          # the long direction
+    n2 = np.array([-a2[1], a2[0]])
+    s = (xy - m) @ a2                                     # along the axis
+    lo, hi = np.percentile(s, 0.5), np.percentile(s, 99.5)
+    length = float(hi - lo) + 0.006                       # the extreme pixels sample just inside the ends
+    zt = float(np.percentile(pw[:, 2], 97))
+    best = None
+    for pr in bottles:
+        r = pr.size[0] / 2
+        body = pw[:, 2] > zt - 0.35 * r                   # the body's top strip: above the shoulder (0.66 r)
+        if body.sum() < 12:
+            continue
+        q = np.column_stack([(xy[body] - m) @ n2, pw[body, 2]])
+        c2, rms = fit_circle_r(q, np.array([float(np.median(q[:, 0])), zt - r]), r)
+        res = np.abs(np.linalg.norm(q - c2, axis=1) - r)
+        keep = res < max(3 * rms, 0.003)
+        if keep.sum() >= 12 and keep.sum() < len(q):
+            c2, rms = fit_circle_r(q[keep], c2, r)
+        # it rests on a support: its axis is r above it
+        z_sup = min(abs(c2[1] - r - z) for z, _ in supports) if supports else 0.0
+        score = rms + 0.25 * abs(length - pr.size[2]) + 0.5 * z_sup
+        if best is None or score < best[0]:
+            best = (score, pr, c2, rms, z_sup, body)
+    if best is None:
+        return None
+    _, pr, c2, rms, z_sup, body = best
+    if rms > 0.0035 or z_sup > 0.012:
+        return None
+    if cut is not None and not (cut[s < lo + 0.012].any() or cut[s > hi - 0.012].any())             and abs(length - pr.size[2]) > 0.05:
+        return None
+    sb = s[body]
+    b_lo, b_hi = np.percentile(sb, 0.5), np.percentile(sb, 99.5)
+    half = pr.size[2] / 2
+    if cut is None:
+        cut_lo = cut_hi = False
+    else:
+        cut_lo = bool(cut[s < lo + 0.012].any())
+        cut_hi = bool(cut[s > hi - 0.012].any())
+    base_lo = (b_lo - lo) <= (hi - b_hi)                  # the strip reaches the low end: the base is there
+    if cut_lo and cut_hi:
+        return None                                       # both ends hidden: the tracker coasts on
+    # the point tracked (and gripped) is the middle of the BODY — the bottle's centre of mass (its mass is in
+    # the body, not the neck): held there, it doesn't swing round in the jaw
+    com = BOTTLE_BODY / 2 * pr.size[2]                    # from the base
+    if base_lo:
+        mid = (b_lo - 0.003 + com) if not cut_lo else (hi + 0.003 - pr.size[2] + com)
+    else:
+        mid = (b_hi + 0.003 - com) if not cut_hi else (lo - 0.003 + pr.size[2] - com)
+    c = np.r_[m + a2 * mid + n2 * c2[0], c2[1]]
+    return c, pr, np.r_[a2, 0.0]
 
 
 def _top_face(pw: np.ndarray, rng, tol: float = 0.004):
@@ -608,7 +780,7 @@ class Track:
 
     def supported(self, x=None) -> bool:
         x = self.x if x is None else x
-        bottom = x[2] - self.product.size[2] / 2
+        bottom = x[2] - self.product.rest_half
         from . import snapping
         return abs(x[5]) < 0.3 and any(abs(bottom - z) < 0.02 and (obj is None or snapping.contains(obj, x[:2]))
                                        for z, obj in self.supports)
@@ -708,6 +880,10 @@ class RollTrack(Track):
 
     def __init__(self, det: Detection, product: Product, supports: list[tuple]):
         super().__init__(det, product, supports)
+        if product.shape == "bottle":
+            # a lying bottle's centre: the circle fit gives the axis line to ~1 mm, but along the axis it comes
+            # from where the base ends — a few mm (a pixel is ~5 mm)
+            self.R_MEAS = (0.003, 0.003, 0.0015)
         self.x = np.r_[det.centre, np.zeros(6)]
         self.P = np.diag([0.004 ** 2] * 3 + [1.5 ** 2] * 3 + [0.6 ** 2] * 3)
 
@@ -790,7 +966,10 @@ class RollTrack(Track):
         """Predicted 2×2 covariance of the ball's x-y position at time t (no new frames): the estimate's own
         uncertainty carried forward, F P Fᵀ. (The filter's jerk noise Q is there to let it follow the one
         sudden change — coming to rest — which the stop-aware prediction already models.)"""
-        dt = max(t - self.t, 0.0)
+        # only as far as it keeps rolling: once the prediction has it at rest (state_at holds it there), its
+        # uncertainty stops growing too. Carried on with a constant-acceleration F, a stopped ball's σ_a grows
+        # into tens of mm over a second or two — and the commit rule then waited on it forever.
+        dt = min(max(t - self.t, 0.0), self.stop_time())
         F = self._F(dt)
         return (F @ self.P @ F.T)[:2, :2]
 
@@ -826,7 +1005,7 @@ class Tracker:
         for i, d in enumerate(dets):
             if i not in used:
                 pr = self.products[d.product]
-                cls = RollTrack if pr.shape == "sphere" else Track
+                cls = RollTrack if pr.rolls else Track
                 self.tracks.append(cls(d, pr, self.supports))
         self.tracks = [tr for tr in self.tracks if t - tr.last_seen < 0.25]
 
@@ -1037,18 +1216,29 @@ class Episode:
         """Places on the table, a grid near the robot's side."""
         T = P.object_frame(tb)
         out = []
-        # 200 mm apart: room for the jaw (it only opens 25 mm past a part to let go) between parts standing there
-        for j in range(4):
-            for i in range(6):
-                p = T @ np.array([-0.5 + i * 0.2, -0.3 + j * 0.2, 0.0, 1.0])
-                out.append(p[:3])
+        bottles = [p for p in self.products if p.shape == "bottle"]
+        if bottles:
+            # bottles laid on their side ACROSS the table, side by side like a row on a shelf (the band of the
+            # table the hand reaches pointing down is long and narrow): a fine grid of spots to choose from
+            tx, ty = (float(v) for v in tb.params.get("size", [1.2, 0.8])[:2])
+            L = max(p.size[2] for p in bottles)
+            for y in np.arange(-ty / 2 + L / 2 + 0.03, ty / 2 - L / 2 - 0.029, 0.025):
+                for x in np.arange(-tx / 2 + 0.07, tx / 2 - 0.069, 0.025):
+                    out.append((T @ np.array([x, y, 0.0, 1.0]))[:3])
+        else:
+            # 200 mm apart: room for the jaw (it only opens 25 mm past a part to let go) between parts standing there
+            for j in range(4):
+                for i in range(6):
+                    p = T @ np.array([-0.5 + i * 0.2, -0.3 + j * 0.2, 0.0, 1.0])
+                    out.append(p[:3])
         # only spots the arm can really put a part on (hand down, from above and on the table) ...
         from . import planner as PL
         ok = []
         for p in out:
             good = True
             for dz in (0.08, 0.35):
-                Tt = tool_frame([p[0], p[1], self.table_top + dz], float(tb.pose.rpy[2]) + math.pi / 2, up=False)
+                Tt = tool_frame([p[0], p[1], self.table_top + dz], float(tb.pose.rpy[2]) + (0.0 if bottles else
+                                                                                             math.pi / 2), up=False)
                 if PL.reach_check(self.plan_cell, self.rid, Tt).level == "bad":
                     good = False
                     break
@@ -1057,6 +1247,19 @@ class Episode:
         # ... filled farthest first (like palletizing): parts already standing are then beyond the hand, never
         # under the arm reaching for the next spot — nearest first, the upper arm swept them over
         ok.sort(key=lambda p: -float(np.linalg.norm(p[:2])))
+        if bottles and ok:
+            # as many as fit, farthest first, none in another's way: along the table (the jaw opens that way) a
+            # diameter plus room for the open jaw's fingers; across it a length and a bit (held off-centre, at
+            # the body)
+            dx = max(p.size[0] for p in bottles) + 0.065
+            dy = max(p.size[2] for p in bottles) + 0.12
+            Ti = np.linalg.inv(T)
+            loc = [(Ti @ np.r_[p, 1.0])[:2] for p in ok]
+            chosen: list[int] = []
+            for i, q in enumerate(loc):
+                if all(abs(q[0] - loc[j][0]) >= dx or abs(q[1] - loc[j][1]) >= dy for j in chosen):
+                    chosen.append(i)
+            ok = [ok[i] for i in chosen]
         return ok or out
 
     def _ready_pose(self) -> np.ndarray:
@@ -1176,6 +1379,11 @@ class Episode:
         da = m.jnt_dofadr[j]
         w = R @ d.qvel[da + 3:da + 6]
         v = d.qvel[da:da + 3] + np.cross(w, R @ [0, 0, h / 2])
+        if self.motion == "roll" and eng.part_obj(pid).params.get("shape") == "bottle":
+            # rolled on its side: what is tracked is the middle of its body (its centre of mass), its axis (z)
+            c = d.xpos[b] + R @ [0, 0, BOTTLE_BODY / 2 * h]
+            v = d.qvel[da:da + 3] + np.cross(w, R @ [0, 0, BOTTLE_BODY / 2 * h])
+            return c, v.copy(), math.atan2(R[1, 2], R[0, 2]), float(w[2])
         return c, v.copy(), math.atan2(R[1, 0], R[0, 0]), float(w[2])
 
     def _set(self, pid: str | None, outcome: str, why: str = "") -> None:
@@ -1188,6 +1396,24 @@ class Episode:
             return
         r.outcome, r.why = outcome, why
 
+    def _resting_ok(self, pid: str, pr: Product | None = None) -> bool:
+        """Is the part resting the way it should on the table: upright — or, a ball, any way up; a bottle
+        rolled in, lying on its side (its axis level, its centre one radius up)."""
+        b = mujoco.mj_name2id(self.eng.model, mujoco.mjtObj.mjOBJ_BODY, pid)
+        zz = abs(self.eng.data.xmat[b].reshape(3, 3)[2, 2])
+        prm = self.eng.part_obj(pid).params
+        if prm.get("shape") == "ball":
+            return True
+        if self.motion == "roll" and prm.get("shape") == "bottle":
+            return zz < 0.1
+        return zz > 0.95
+
+    def _rest_half(self, pid: str) -> float:
+        prm = self.eng.part_obj(pid).params
+        if prm.get("shape") == "ball" or (self.motion == "roll" and prm.get("shape") == "bottle"):
+            return float(prm["size"][0]) / 2
+        return float(prm["size"][2]) / 2
+
     def _recheck(self) -> None:
         """A placed part that no longer stands upright on the table isn't placed (checked as the run goes, so
         the live count stays true, and once more at the end)."""
@@ -1198,11 +1424,9 @@ class Episode:
             if p.outcome != "placed" or p.part in self.eng.gripped(self.rid):
                 continue
             c, _, _, _ = self.truth(p.part)
-            b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, p.part)
-            upright = (abs(d.xmat[b].reshape(3, 3)[2, 2]) > 0.95
-                       or self.eng.part_obj(p.part).params.get("shape") == "ball")      # a ball has no "upright"
-            h = float(self.eng.part_obj(p.part).params["size"][2])
-            if not (upright and snapping.contains(tb, c[:2]) and abs(c[2] - (self.table_top + h / 2)) < 0.02):
+            upright = self._resting_ok(p.part)
+            if not (upright and snapping.contains(tb, c[:2]) and abs(c[2] - (self.table_top + self._rest_half(p.part)))
+                    < 0.02):
                 p.outcome, p.why = "dropped", "knocked over after it was placed"
 
     def _launched(self) -> list[str]:
@@ -1563,16 +1787,21 @@ class Episode:
     def _grasp_dz(self, pr: Product) -> float:
         """Picking from above: how far the TCP is above the part's centre. A ball is held on its equator
         (the widest place — the squeeze can't push it up or down out of the jaw)."""
-        if pr.shape == "sphere":
+        if pr.rolls:                                       # a ball, or a bottle on its side: at its axis
             return 0.0
         return pr.size[2] / 2 - min(self.gr.grip_depth, pr.size[2] * 0.45)
 
     # ---- roll: a ball slowing down on a table
-    def _roll_yaw(self, v: np.ndarray, current: float) -> float:
+    def _roll_yaw(self, v: np.ndarray, current: float, tr: "Track | None" = None, t: float | None = None) -> float:
         """Jaw direction (tool y = the closing axis) for a ball rolling with velocity v: ALONG its heading.
         The prediction is least sure along the heading (timing / deceleration errors) and sure across it
         (a ball rolls straight); the jaw's opening (stroke − Ø) has slack along its closing axis, the pads'
-        width across it. Either way round (180°): the nearest to where the jaw points now."""
+        width across it. Either way round (180°): the nearest to where the jaw points now.
+        A bottle on its side: always ACROSS its axis (the tracked axis direction + 90°) — which, rolling, is
+        along its heading too; at rest it is the only way the jaw holds it."""
+        if tr is not None and tr.product.shape == "bottle" and tr.n_yaw > 0:
+            across = tr.yaw_at(t if t is not None else tr.t)[0] + math.pi / 2
+            return current + _wrap(across - current, math.pi)
         if float(np.linalg.norm(v[:2])) < 0.05:
             return current                                # at rest: any direction holds a ball
         heading = math.atan2(v[1], v[0])
@@ -1594,7 +1823,7 @@ class Episode:
             p, v = tr.state_at(now + dt)
             if not snapping.contains(self.surface, p[:2], margin=-0.05):
                 break                                     # would be gone over the edge by then
-            T = tool_frame(p + [0, 0, hover], self._roll_yaw(v, yaw0), up=False)
+            T = tool_frame(p + [0, 0, hover], self._roll_yaw(v, yaw0, tr, now + dt), up=False)
             q = self._solve(T, fast=True)
             if q is None:
                 continue
@@ -1605,23 +1834,31 @@ class Episode:
             return                                        # not reachable yet: look again next tick
         if t_i - now > 2.0:
             return                                        # too early to commit: the estimate keeps improving
-        self.done_tracks.add(tr.id)
-        pid = self._match(tr)
         p_i, v_i = tr.state_at(t_i)
-        yaw_c = self._roll_yaw(v_i, yaw0)                 # locked: a ball rolls straight
-        # how sure is the prediction at the intercept, along and across the heading (for the log)
+        yaw_c = self._roll_yaw(v_i, yaw0, tr, t_i)        # locked: a ball (a bottle) rolls straight
+        # how sure is the prediction at the intercept, along and across the heading
         Pxy = tr.cov_at(t_i + 0.36)                       # ~ when the jaw closes
         s = float(np.linalg.norm(v_i[:2]))
         u_ = v_i[:2] / s if s > 1e-3 else np.array([math.cos(yaw_c), math.sin(yaw_c)])
         n_ = np.array([-u_[1], u_[0]])
+        sig_along = math.sqrt(float(u_ @ Pxy @ u_))
+        sig_across = math.sqrt(float(n_ @ Pxy @ n_))
+        if sig_along > ROLL_COMMIT_SIGMA[0] or sig_across > ROLL_COMMIT_SIGMA[1]:
+            # a fresh track (a few frames): the jaw would knock the ball rather than close on it, and the
+            # chase after it costs more than waiting. Wait for more frames while it stays on the table.
+            p_l, _ = tr.state_at(now + ROLL_COMMIT_WAIT)
+            if snapping.contains(self.surface, p_l[:2], margin=-0.05):
+                return
+        self.done_tracks.add(tr.id)
+        pid = self._match(tr)
         self.commit_log.append({
             "t": round(now, 3), "track": tr.id, "part": pid, "intercept_t": round(t_i, 3),
             "intercept_mm": [round(float(x) * 1000) for x in p_i], "speed_mm_s": round(s * 1000),
             "decel_mm_s2": round(-float(tr.x[6:8] @ u_) * 1000) if s > 1e-3 else None,
             "stops_in_s": round(tr.stop_time(), 2) if tr.stop_time() < 99 else None,
             "jaw_yaw_deg": round(math.degrees(_wrap(yaw_c, 2 * math.pi)), 1),
-            "sigma_along_mm": round(math.sqrt(float(u_ @ Pxy @ u_)) * 1000, 1),
-            "sigma_across_mm": round(math.sqrt(float(n_ @ Pxy @ n_)) * 1000, 1)})
+            "sigma_along_mm": round(sig_along * 1000, 1),
+            "sigma_across_mm": round(sig_across * 1000, 1)})
         self.status = f"Tracking the {pr.key}"
         if pid:
             self._pr[pid].err = {"at_commit": self._errors(tr, pid)}
@@ -1792,7 +2029,7 @@ class Episode:
         # where the part sits in the jaw, along the tool axis (+ = further out than the TCP), from the
         # gripper's geometry as a real cell knows it — not from the simulator: caught parts rest on the palm,
         # parts picked from above are held grip_depth below their top
-        h = pr.size[2]
+        h = 2 * pr.rest_half                  # its height as it is held: a lying bottle's is its diameter
         if self.up:
             c_off = -(self.gr.pad[1] / 2 + 0.012) + h / 2
         else:
@@ -1806,13 +2043,17 @@ class Episode:
         # the jaw closes across the short side: put the part's long side along the table's
         jaw = self._tool_yaw_now()
         want = yaw_tb + math.pi / 2 if pr.period else jaw
-        if pr.period:
+        if pr.shape == "bottle":
+            # held across its diameter, its axis along the pads: laid down across the table (the jaw closing
+            # along it), side by side with the others
+            want = yaw_tb
+        if pr.period and pr.shape != "bottle":
             # which way round is it held? the finger opening says (a real jaw reports its position)
             gap = float(self.eng.data.qpos[self.eng._grip[self.rid]["finger_q"]].sum())
             if abs(gap - pr.size[0]) + 0.005 < abs(gap - pr.size[1]):
                 want = yaw_tb                         # closed across its long side
         # the jaw may hold the part either way round (and a square part at 90° too): any of those squares it
-        step_ = math.pi / 2 if pr.period and pr.period < math.pi - 1e-6 else math.pi
+        step_ = math.pi / 2 if pr.period and pr.period < math.pi - 1e-6 and pr.shape != "bottle" else math.pi
         base = jaw + _wrap(want - jaw, step_)
         q_a, yaw, above = None, base, None
         for tries in range(3):                        # a spot it can't reach from here: the next one
@@ -1858,8 +2099,8 @@ class Episode:
         r = self._pr[pid]
         c, _, yw, _ = self.truth(pid)
         bb = mujoco.mj_name2id(self.eng.model, mujoco.mjtObj.mjOBJ_BODY, pid)
-        on_table = ((abs(self.eng.data.xmat[bb].reshape(3, 3)[2, 2]) > 0.95 or pr.shape == "sphere")  # standing
-                    and abs(c[2] - (self.table_top + pr.size[2] / 2)) < 0.02
+        on_table = (self._resting_ok(pid)                         # standing (a lying bottle: lying)
+                    and abs(c[2] - (self.table_top + self._rest_half(pid))) < 0.02
                     and snapping.contains(self.cell.get(self.task["table"]), c[:2])
                     and float(np.linalg.norm(c[:2] - slot[:2])) < 0.08)
         if on_table:
@@ -1916,9 +2157,10 @@ class Episode:
                 return e.value
 
 
-def run(seed: int = 0, motion: str | None = None, count: int | None = None, **kw) -> Result:
+def run(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
+        rolling: str = "ball", **kw) -> Result:
     """Build a scene and run it headless."""
-    sc = build(seed, motion, count)
+    sc = build(seed, motion, count, camera, rolling)
     return Episode(sc, **kw).run()
 
 
