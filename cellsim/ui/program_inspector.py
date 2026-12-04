@@ -180,6 +180,9 @@ class ProgramInspector(QFrame):
         if step["type"] == "depalletize":
             self._build_depal(step)
             return
+        if step["type"] == "track_pick":
+            self._build_track(step)
+            return
         if step["type"] == "wait":
             sec = NumberField(0, 600, 1, " s")
             sec.editingFinished.connect(lambda: self._commit_step(seconds=sec.value()))
@@ -302,6 +305,66 @@ class ProgramInspector(QFrame):
         self.col.addSpacing(4)
         self.col.addWidget(rem)
 
+    def _build_track(self, step: dict) -> None:
+        """A moving-parts card: what it does, and how the camera finds the parts — its depth image, or its
+        colour image alone (calibrated rays onto the surface the parts rest on)."""
+        lbl = QLabel(objectName="subtle")
+        lbl.setWordWrap(True)
+        self._fields["track_lbl"] = lbl
+        self.col.addWidget(lbl)
+        sens = QComboBox()
+        sens.setToolTip("How the tracking camera finds each part.\n"
+                        "Depth image: 3-D points straight from the camera.\n"
+                        "Colour image only: the part's colour in the picture; the calibrated camera's rays meet the "
+                        "surface the part rests on (belt or table) — no depth at all")
+        sens.addItem("Depth image", "depth")
+        sens.addItem("Colour image only", "color")
+        sens.activated.connect(lambda i: self._commit_step(sensing=sens.itemData(i)))
+        self._fields["track_sensing"] = sens
+        src = QComboBox()
+        src.setToolTip("Which colour pictures it works from.\n"
+                       "Sharp: each frame rendered at its instant, with sensor noise (fast).\n"
+                       "D435 stream: the emulated RealSense D435 colour stream — 960×540 at 60 fps, rolling shutter, "
+                       "motion blur, Bayer and YUYV (slower: the run plays a few times slower)")
+        src.addItem("Sharp frames", "sharp")
+        src.addItem("D435 stream", "d435")
+        src.activated.connect(lambda i: self._commit_step(color_source=src.itemData(i)))
+        self._fields["track_source"] = src
+        self._row(("Sees parts with", sens))
+        self._row(("Colour frames", src))
+        why = QLabel(objectName="subtle")
+        why.setWordWrap(True)
+        self._fields["track_why"] = why
+        self.col.addWidget(why)
+        hint = QLabel("Press ▶ in Run mode; 👁 Tracking camera shows the camera's picture live.", objectName="subtle")
+        hint.setWordWrap(True)
+        self.col.addWidget(hint)
+        rem = QPushButton("🗑  Delete", objectName="danger")
+        rem.clicked.connect(self._delete_step)
+        self.col.addSpacing(4)
+        self.col.addWidget(rem)
+
+    def _load_track(self, step: dict) -> None:
+        from ..sim import tracking
+        self._set("track_lbl", P.track_summary(self.session.cell, step))
+        motion = step.get("motion") or "belt"
+        sensing = step.get("sensing") or "depth"
+        self._set("track_sensing", sensing)
+        self._set("track_source", step.get("color_source") or "sharp")
+        sens, src = self._fields.get("track_sensing"), self._fields.get("track_source")
+        # colour only places parts resting on a known surface: grey it out for parts in the air
+        no_color = tracking.sensing_problem(motion, "color")
+        if sens is not None:
+            item = sens.model().item(sens.findData("color"))
+            if item is not None:
+                item.setEnabled(no_color is None or sensing == "color")
+                item.setToolTip(no_color or "")
+        if src is not None:
+            src.setEnabled(sensing == "color")
+        why = no_color if sensing != "color" else tracking.sensing_problem(motion, sensing,
+                                                                           step.get("color_source") or "sharp")
+        self._set("track_why", f"{why}." if why else "")
+
     def _ask_again(self, sid: str) -> None:
         from ..sim import ai_pick
         cell = self.session.cell
@@ -399,6 +462,9 @@ class ProgramInspector(QFrame):
                         c.setCurrentIndex(i)
             if sp is not None and sp.level == "ok":
                 self._set_note("note", "ok", "✓ Ready  ·  runs closed loop: it looks before every pick")
+            return
+        if step["type"] == "track_pick":
+            self._load_track(step)
             return
         if step["type"] == "palletize":
             from ..sim import conveyor
@@ -516,8 +582,9 @@ class ProgramInspector(QFrame):
         acts.addWidget(home)
         self.col.addLayout(acts)
         self._section("Joints")
-        names = ("Base", "Shoulder", "Elbow", "Wrist 1", "Wrist 2", "Wrist 3")
         kin = planner.kinematics(self.session.cell, rid)
+        names = (("Base", "Shoulder", "Elbow", "Wrist 1", "Wrist 2", "Wrist 3") if kin.is_ur
+                 else tuple(f"Joint {j + 1}" for j in range(kin.dof)))
         for j, name in enumerate(names):
             row = QHBoxLayout()
             lbl = QLabel(name, objectName="subtle")
@@ -525,7 +592,7 @@ class ProgramInspector(QFrame):
             row.addWidget(lbl)
             sl = QSlider(Qt.Orientation.Horizontal)
             lo, hi = math.degrees(kin.q_min[j]), math.degrees(kin.q_max[j])
-            sl.setRange(int(max(lo, -360)), int(min(hi, 360)))
+            sl.setRange(math.ceil(max(lo, -360)), math.floor(min(hi, 360)))
             sl.valueChanged.connect(lambda v, j=j: self._jog_joint(j, v))
             sl.sliderReleased.connect(self.session.stack.end_merge)
             row.addWidget(sl, 1)
@@ -546,7 +613,7 @@ class ProgramInspector(QFrame):
         T = planner.tcp_world(cell, rid, q)
         for k, v in zip(("tx", "ty", "tz"), T[:3, 3]):
             self._set(k, v * 1000)
-        for j in range(6):
+        for j in range(len(q)):
             sl = self._fields.get(f"j{j}")
             if sl is not None and not sl.isSliderDown():
                 self._set(f"j{j}", round(math.degrees(q[j])))

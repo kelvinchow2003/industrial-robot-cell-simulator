@@ -97,6 +97,8 @@ class RandomScene(Command):
     grasp_noise_mm: float = 0.0
     camera: str = "overhead"                 # template "moving": the tracking camera, "overhead" or "base"
     rolling: str = "ball"                    # family "roll": what is rolled, "ball" or "bottle"
+    sensing: str = "depth"                   # template "moving": locate parts from the "depth" or "color" image
+    color_source: str = "sharp"              # ... colour: "sharp" frames or the full emulated "d435" stream
     _before: dict | None = None
     _after: dict | None = None
     _task: dict | None = None
@@ -107,7 +109,8 @@ class RandomScene(Command):
         if self._after is None:
             try:
                 sc = scenes.build(self.template, int(self.seed), self.family, float(self.grasp_noise_mm),
-                                  camera=str(self.camera), rolling=str(self.rolling))
+                                  camera=str(self.camera), rolling=str(self.rolling), sensing=str(self.sensing),
+                                  color_source=str(self.color_source))
             except (ValueError, KeyError) as e:
                 raise CommandError(str(e.args[0]) if e.args else str(e)) from None
             self._after, self._task = sc.cell.to_dict(), sc.task
@@ -418,6 +421,8 @@ class SetParams(Command):
                 obj.params.pop("color", None)            # the new material brings its colour
             if obj.kind == "robot" and "model" in new:
                 _check_robot_model(new)
+                if new["model"] != obj.params.get("model") and "q" not in new:
+                    obj.params.pop("q", None)            # another arm: its taught pose doesn't fit
                 if self.object_name is None and obj.name.split(" ")[0] == obj.params.get("model"):
                     obj.name = _unique_name(cell, new["model"])   # keep "UR10e" labels honest
             old_top = snapping.top_z(obj)
@@ -648,7 +653,8 @@ class AddWaypoint(_ProgramCommand):
 class UpdateStep(_ProgramCommand):
     name: ClassVar[str] = "update_step"
     summary: ClassVar[str] = ("Change a step: pos/rpy (in its ref frame), world_pos (cell frame, keeps its ref), "
-                              "ref (re-ties it, keeping the waypoint where it is), motion, speed, seconds, title.")
+                              "ref (re-ties it, keeping the waypoint where it is), motion, speed, seconds, title; "
+                              "a moving-parts card: sensing ('depth' | 'color') and color_source ('sharp' | 'd435').")
     step: str = ""
     pos: list | None = None
     rpy: list | None = None
@@ -658,6 +664,8 @@ class UpdateStep(_ProgramCommand):
     speed: float | None = None
     seconds: float | None = None
     title: str | None = None
+    sensing: str | None = None               # moving-parts card: "depth" or "color" (its colour image alone)
+    color_source: str | None = None          # ... colour: "sharp" frames or the full emulated "d435" stream
     _before: dict | None = None
 
     def do(self, cell: Cell) -> dict:
@@ -716,6 +724,16 @@ class UpdateStep(_ProgramCommand):
             if not 0 <= float(self.seconds) <= 600:
                 raise CommandError("seconds must be between 0 and 600")
             st["seconds"] = float(self.seconds)
+        if self.sensing is not None or self.color_source is not None:
+            if st["type"] != "track_pick":
+                raise CommandError("sensing / color_source belong to a moving-parts card")
+            from . import tracking
+            sensing = self.sensing if self.sensing is not None else st.get("sensing") or "depth"
+            source = self.color_source if self.color_source is not None else st.get("color_source") or "sharp"
+            why = tracking.sensing_problem(st.get("motion") or "belt", sensing, source)
+            if why:
+                raise CommandError(why)
+            st["sensing"], st["color_source"] = sensing, source
         if self.title is not None:
             st["title"] = self.title
         cell.programs[rid]["steps"][i] = st
@@ -1161,7 +1179,8 @@ class AddDepalletize(_ProgramCommand):
 @dataclass
 class SetRobotPose(Command):
     name: ClassVar[str] = "set_robot_pose"
-    summary: ClassVar[str] = "Put a robot's arm in a pose: 6 joint angles `q` (radians). It starts its program from here."
+    summary: ClassVar[str] = ("Put a robot's arm in a pose: its joint angles `q` (radians; 6 on a UR, 7 on a "
+                              "Franka FR3). It starts its program from here.")
     structural: ClassVar[bool] = False
     robot_pose: ClassVar[bool] = True
     robot: str | None = None
@@ -1175,9 +1194,19 @@ class SetRobotPose(Command):
         try:
             q = [float(v) for v in self.q]
         except TypeError:
-            raise CommandError("q must be a list of 6 joint angles (rad)") from None
-        if len(q) != 6:
-            raise CommandError(f"q needs 6 joint angles, got {len(q)}")
+            raise CommandError("q must be a list of joint angles (rad)") from None
+        from .library import ROBOTS
+        entry = ROBOTS.get(rob.params.get("model"))
+        n = entry.dof if entry else 6
+        if len(q) != n:
+            raise CommandError(f"q needs {n} joint angles for the {rob.params.get('model')}, got {len(q)}")
+        if entry is not None and not entry.is_ur:
+            from ..core.ur_models import get_model
+            m = get_model(entry.core_model)
+            bad = [i + 1 for i, v in enumerate(q) if not m.q_min[i] - 1e-6 <= v <= m.q_max[i] + 1e-6]
+            if bad:
+                raise CommandError(f"Joint {bad[0]} is outside its range ({m.q_min[bad[0] - 1]:.2f} to "
+                                   f"{m.q_max[bad[0] - 1]:.2f} rad)")
         if self._rid is None:
             self._rid, self._had = rob.id, "q" in rob.params
             self._before = copy.deepcopy(rob.params.get("q"))

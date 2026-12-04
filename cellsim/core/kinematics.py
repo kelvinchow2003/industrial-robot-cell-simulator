@@ -154,19 +154,27 @@ class IKResult:
 
 
 class Kinematics:
-    """FK/IK/Jacobian for a specific :class:`URModel`."""
+    """FK/IK/Jacobian for a specific :class:`URModel` — or any serial arm whose model
+    carries a ``chain`` in the same URDF convention (e.g. the 7-joint Franka FR3, see
+    :mod:`franka_models`). ``dof`` is the joint count; a redundant arm (dof > 6) resolves
+    its spare freedom in IK by pulling towards ``model.rest`` and away from joint limits."""
 
     def __init__(self, model: URModel):
         self.model = model
         self.q_min = np.asarray(model.q_min, dtype=float)
         self.q_max = np.asarray(model.q_max, dtype=float)
+        self.dof = len(self.q_min)
+        self.is_ur = getattr(model, "chain", None) is None
         self._tcp = np.eye(4)           # tool0 -> TCP offset
         self._base = np.eye(4)          # world -> robot base (mount) transform
         self.base_height = 0.0          # metres the base is lifted (pedestal)
-        self._load_urdf(model.name)
-        # kept for any legacy reference; kinematics now use the URDF chain
-        self.a = np.asarray(model.a, dtype=float)
-        self.d = np.asarray(model.d, dtype=float)
+        if self.is_ur:
+            self._load_urdf(model.name)
+            # kept for any legacy reference; kinematics now use the URDF chain
+            self.a = np.asarray(model.a, dtype=float)
+            self.d = np.asarray(model.d, dtype=float)
+        else:
+            self._load_chain(model.chain)
 
     def _load_urdf(self, name: str) -> None:
         """Load UR's exact per-joint origins + tool frames for this model."""
@@ -178,6 +186,16 @@ class Kinematics:
         self._flange_tcp = self._flange @ self._tool0 @ self._tcp
         self._offsets = spec["offsets"]                       # mesh mount offsets
         self._mesh_paths = spec["paths"]
+
+    def _load_chain(self, chain: dict) -> None:
+        """A generic chain: joint origins, then flange and tool0 as (x, y, z, r, p, y)."""
+        self._O = [_origin_matrix(*j) for j in chain["joints"]]
+        self._flange = _origin_matrix(*chain["flange"])
+        self._tool0 = _origin_matrix(*chain["tool0"])
+        self._flange_tcp = self._flange @ self._tool0 @ self._tcp
+        self._offsets, self._mesh_paths = {}, {}
+        rest = getattr(self.model, "rest", None)
+        self._rest = np.asarray(rest if rest else (self.q_min + self.q_max) / 2, float)
 
     # ---- configuration ----------------------------------------------------
     def set_model(self, model: URModel) -> None:
@@ -222,6 +240,8 @@ class Kinematics:
             [2] upper_arm_link  [6] wrist_3_link
             [3] forearm_link    [7] TCP (tool0 * tcp offset)
 
+        (a ``dof``-joint arm in general: [0] base, [1..dof] its links, [dof + 1] TCP)
+
         Each joint applies its fixed origin then rotates about local +Z by q_i,
         exactly as UR's URDF does — so these frames drive both the Jacobian and
         the placement of UR's real visual meshes.
@@ -233,12 +253,12 @@ class Kinematics:
             F = F @ self._O[i] @ np.array(((c, -s, 0.0, 0.0), (s, c, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0),
                                            (0.0, 0.0, 0.0, 1.0)))
             frames.append(F)
-        frames.append(F @ self._flange_tcp)       # index 7: TCP
+        frames.append(F @ self._flange_tcp)       # index dof + 1: TCP
         return frames
 
     def tool0(self, q: np.ndarray) -> np.ndarray:
         """The UR tool0 frame (flange TCP) without any extra tool offset."""
-        return self.fk_frames(q)[6] @ self._flange @ self._tool0
+        return self.fk_frames(q)[self.dof] @ self._flange @ self._tool0
 
     def forward(self, q: np.ndarray, tcp: bool = True) -> np.ndarray:
         """Base->TCP (tcp=True) or base->tool0 (tcp=False) transform."""
@@ -258,16 +278,16 @@ class Kinematics:
 
     # ---- Jacobian ---------------------------------------------------------
     def jacobian(self, q: np.ndarray, tcp: bool = True) -> np.ndarray:
-        """Geometric Jacobian 6x6 in the base frame (all joints revolute, +Z)."""
+        """Geometric Jacobian 6 x dof in the base frame (all joints revolute, +Z)."""
         frames = self.fk_frames(q)
         return self._jacobian_from(frames, (frames[-1] if tcp else self.tool0(q))[:3, 3])
 
     @staticmethod
     def _jacobian_from(frames, o_end) -> np.ndarray:
         # joint i axis/position = z/origin of the link frame it produces
-        F = np.asarray(frames[1:7])
+        F = np.asarray(frames[1:-1])
         z, r = F[:, :3, 2], o_end - F[:, :3, 3]
-        J = np.empty((6, 6))
+        J = np.empty((6, len(F)))
         # cross product written out: np.cross is ~10x slower on tiny arrays
         J[0] = z[:, 1] * r[:, 2] - z[:, 2] * r[:, 1]
         J[1] = z[:, 2] * r[:, 0] - z[:, 0] * r[:, 2]
@@ -302,7 +322,7 @@ class Kinematics:
         it = 0
         for it in range(1, max_iter + 1):
             frames = self.fk_frames(q)
-            T = frames[-1] if tcp else frames[6] @ self._flange @ self._tool0
+            T = frames[-1] if tcp else frames[self.dof] @ self._flange @ self._tool0
             p = T[:3, 3]
             R = T[:3, :3]
             e_pos = p_t - p
@@ -316,6 +336,8 @@ class Kinematics:
             # damped least squares: dq = J^T (J J^T + λ²I)^-1 e
             JJt = J @ J.T + (damping ** 2) * np.eye(6)
             dq = J.T @ np.linalg.solve(JJt, err)
+            if self.dof > 6:
+                dq += self._null_step(q, J, JJt)
             dq = np.clip(dq, -0.4, 0.4)              # step limit for stability
             q = q + dq
             q = np.clip(q, self.q_min, self.q_max)
@@ -324,13 +346,34 @@ class Kinematics:
         return IKResult(q=self._wrap(q), success=success, iterations=it,
                         pos_error=pos_err, rot_error=rot_err)
 
+    #: how hard a redundant arm's spare freedom is pulled towards the rest posture / away
+    #: from its joint limits (per IK iteration, in the Jacobian's null space)
+    NULL_GAIN = 0.15
+
+    def _null_step(self, q: np.ndarray, J: np.ndarray, JJt: np.ndarray) -> np.ndarray:
+        """A step that doesn't move the tool (null space of J) towards ``rest``, pushing
+        harder near a joint limit — so the elbow stays where an operator expects it and a
+        long straight move doesn't creep into a limit."""
+        span = self.q_max - self.q_min
+        u = (q - self.q_min) / span                               # 0 … 1 across each joint's range
+        grad = (self._rest - q) / span * 0.5
+        grad += 0.002 * (1.0 / np.maximum(u, 0.05) ** 2 - 1.0 / np.maximum(1 - u, 0.05) ** 2)
+        N = np.eye(self.dof) - np.linalg.pinv(J, rcond=1e-4) @ J      # exact: never fights the tool error
+        return self.NULL_GAIN * (N @ grad)
+
     def _mid_config(self) -> np.ndarray:
+        if not self.is_ur:
+            return self._rest.copy()
         return np.array([0.0, -np.pi / 2, 0.0, -np.pi / 2, 0.0, 0.0])
 
-    @staticmethod
-    def _wrap(q: np.ndarray) -> np.ndarray:
-        """Wrap joints into (-pi, pi] for a canonical representation."""
-        return (q + np.pi) % (2 * np.pi) - np.pi
+    def _wrap(self, q: np.ndarray) -> np.ndarray:
+        """Wrap joints into (-pi, pi] for a canonical representation (on a non-UR arm a
+        joint whose wrapped value would leave its limits — FR3 joint 6 runs 0.5…4.5 rad —
+        is kept as it is)."""
+        w = (q + np.pi) % (2 * np.pi) - np.pi
+        if self.is_ur:
+            return w
+        return np.where((w >= self.q_min) & (w <= self.q_max), w, q)
 
     # ---- reachability -----------------------------------------------------
     def in_limits(self, q: np.ndarray) -> bool:
@@ -379,7 +422,7 @@ class TrajectoryPlanner:
         dR = matrix_to_rotvec(R1 @ R0.T)
 
         s = self._quintic(np.linspace(0, 1, steps))
-        q_path = np.zeros((steps, 6))
+        q_path = np.zeros((steps, self.kin.dof))
         q_seed = (np.asarray(seed, float) if seed is not None
                   else self.kin.inverse(pose0).q)
         ok = True

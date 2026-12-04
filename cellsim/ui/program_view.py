@@ -314,7 +314,7 @@ class ProgramView:
         obj = self.cell.get(rid)
         reach = ROBOTS[obj.params["model"]].reach_m
         kin = planner.kinematics(self.cell, rid)
-        sh = kin.fk_frames(np.zeros(6))[2][:3, 3]
+        sh = kin.fk_frames(np.zeros(kin.dof))[2][:3, 3]
         dz = z + planner.tool_length(obj.params) - sh[2]          # flange is above the tool tip
         if abs(dz) >= reach:
             return

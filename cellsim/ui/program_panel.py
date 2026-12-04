@@ -149,6 +149,7 @@ class ProgramPanel(QFrame):
         exp.setToolTip("Save the program as a .script file for a real UR controller")
         exp.clicked.connect(self._export)
         col.addWidget(exp)
+        self.export_btn = exp
 
         tip = QFrame(objectName="tip")
         t = QVBoxLayout(tip)
@@ -189,6 +190,10 @@ class ProgramPanel(QFrame):
             g = grippers.of_robot(cell.get(rid).params)
             self.tool.setText(f"Gripper: {g.title} · TCP {g.length * 1000:.0f} mm from the flange "
                               "(change it on the robot in Build mode)")
+            from ..sim.library import ROBOTS
+            e = ROBOTS.get(cell.get(rid).params.get("model"))
+            ur = e is None or e.is_ur
+            self.export_btn.setVisible(ur)          # URScript is a UR controller's language
         self.setEnabled(rid is not None)
 
     def _speed_preview(self, v: int) -> None:

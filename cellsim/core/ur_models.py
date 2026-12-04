@@ -177,6 +177,9 @@ def get_model(name: str) -> URModel:
     try:
         return UR_MODELS[name]
     except KeyError as exc:
+        from .franka_models import ARM_MODELS        # other makers' arms (Franka FR3)
+        if name in ARM_MODELS:
+            return ARM_MODELS[name]
         raise KeyError(
             f"Unknown UR model '{name}'. Known: {', '.join(MODEL_NAMES)}"
         ) from exc

@@ -1,4 +1,4 @@
-"""Generated UR models: compile, match UR's exact kinematics, hold their pose."""
+"""Generated robot models (UR arms, Franka FR3): compile, match the exact kinematics, hold their pose."""
 import mujoco
 import numpy as np
 import pytest
@@ -16,9 +16,10 @@ def test_fk_matches_core_within_0_1mm(name):
     kin = Kinematics(get_model(entry.core_model))
     site = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "tool0")
     rng = np.random.default_rng(0)
+    n = entry.dof
     for _ in range(25):
-        q = rng.uniform(-np.pi, np.pi, 6)
-        d.qpos[:6] = q
+        q = rng.uniform(np.maximum(kin.q_min, -np.pi), np.minimum(kin.q_max, np.pi))
+        d.qpos[:n] = q
         mujoco.mj_kinematics(m, d)
         T = kin.tool0(q)
         assert np.linalg.norm(d.site_xpos[site] - T[:3, 3]) < 1e-4
@@ -33,7 +34,8 @@ def test_holds_home_pose_under_gravity(name):
         b.gravcomp = 1.0
     m = spec.compile()
     d = mujoco.MjData(m)
-    d.qpos[:6] = d.ctrl[:6] = entry.home
+    n = entry.dof
+    d.qpos[:n] = d.ctrl[:n] = entry.home
     for _ in range(1000):          # 2 s
         mujoco.mj_step(m, d)
-    assert np.max(np.abs(d.qpos[:6] - entry.home)) < np.radians(0.5)
+    assert np.max(np.abs(d.qpos[:n] - entry.home)) < np.radians(0.5)

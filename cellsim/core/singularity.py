@@ -33,6 +33,10 @@ real controller running ``movel`` interpolates in Cartesian space, where the
 same pose demands infinite joint speed and faults. A pose the simulation
 glides through can stop the real robot.
 
+Other arms (the 7-joint Franka FR3) don't have these three named families —
+its spare joint lets it move around most of them — so for those only the
+Jacobian margin is measured (``kin.is_ur`` False).
+
 Thresholds are *warnings by default* — a job that grazes a singularity often
 still runs — but :class:`SingularityLimits` can promote them to hard
 failures for a cell that must never risk a protective stop.
@@ -187,8 +191,15 @@ def sigma_min(kin, q) -> float:
         return 0.0
 
 
+def _named(kin) -> bool:
+    """Does this arm have UR's three named singular families?"""
+    return getattr(kin, "is_ur", True)
+
+
 def measure(kin, q) -> dict:
     """Every margin for one configuration, for reporting or plotting."""
+    if not _named(kin):
+        return {WRIST: np.inf, ELBOW: np.inf, SHOULDER: np.inf, JACOBIAN: sigma_min(kin, q)}
     return {WRIST: wrist_margin(q), ELBOW: elbow_margin(q),
             SHOULDER: shoulder_margin(kin, q), JACOBIAN: sigma_min(kin, q)}
 
@@ -207,6 +218,10 @@ def check(kin, q, limits: Optional[SingularityLimits] = None
     if not lim.enabled:
         return None
     sig = sigma_min(kin, q)
+    if not _named(kin):
+        if lim.sigma_min > 0 and sig < lim.sigma_min:
+            return SingularityHit(JACOBIAN, sig, lim.sigma_min, "", sig)
+        return None
 
     wr = wrist_margin(q)
     el = elbow_margin(q)
@@ -260,5 +275,7 @@ def summarise(kin, q_path, stride: int = 1) -> str:
     if q_path is None or len(q_path) == 0:
         return ""
     m = worst_margins(kin, q_path, stride)
+    if not _named(kin):
+        return f"closest approach — σ={m[JACOBIAN]:.3f}"
     return (f"closest approach — wrist {m[WRIST]:.0f}°, elbow {m[ELBOW]:.0f}° "
             f"from straight, shoulder {m[SHOULDER]:.0f} mm, σ={m[JACOBIAN]:.3f}")

@@ -28,6 +28,10 @@ Everything is decided from a **static depth camera**, the way a real cell would 
   - *fall* / *throw* — waits below the predicted flight path with the **catch gripper** facing
     up, the jaw turned to the part's predicted yaw at the catch, **moves down with the part**
     to soften the catch, closes, then places it squared on the table.
+* **Colour instead of depth** (``sensing="color"``, sim/color_track.py): the same tracking and interception,
+  but each part is located in the camera's colour image alone — the calibrated camera's rays meet the known
+  surface the part rests on, and the product's known size fixes the rest. Parts on a surface only (belt,
+  roll): a part in the air can't be located from one colour image.
 * The arm is driven by a **servo**: inverse kinematics of the moving target every 8 ms and a
   joint-space controller limited to the UR's joint speeds and an acceleration limit. Contact
   physics (MuJoCo) decides whether the part is held, slips, or bounces out.
@@ -47,6 +51,12 @@ import numpy as np
 from . import program as P
 
 MOTIONS = ("belt", "fall", "throw", "roll")
+#: how the tracking camera locates the parts: its depth image, or its colour image alone (sim/color_track.py)
+SENSING = ("depth", "color")
+COLOR_SOURCES = ("sharp", "d435")
+#: motions the colour image can track: parts on a known surface (belt, roll), and falling parts — located by
+#: fitting their known shape to their outline, the range pinned down over the frames by gravity
+COLOR_MOTIONS = ("belt", "roll", "fall")
 INSTRUCTIONS = {"roll": "pick up the rolling balls and set them down on the table",
                 "belt": "pick the parts off the moving belt and place them squared on the table",
                 "fall": "catch the falling parts and place them squared on the table",
@@ -82,6 +92,11 @@ BASE_CAMERA = {"roll": ((-0.15, 0.0), 1.75, (0.9, -0.35, 0.75), 70.0),
 #: a bottle's body (full diameter) is this share of its length from the base (parts.py); its mass is there
 BOTTLE_BODY = 0.68
 LATENCY = 0.020                  # camera exposure + processing: a frame reaches the robot this late (s)
+#: colour detections: an established track skips a measurement this unlikely (squared Mahalanobis distance of
+#: the innovation; 3 degrees of freedom: 16 ≈ 99.9 %) — a bottle half behind the arm, its ends mistaken — up to
+#: GATE_SKIPS in a row (then it is believed: the part really is somewhere else)
+GATE_CHI2 = 16.0
+GATE_SKIPS = 3
 
 
 # --------------------------------------------------------------------------- products
@@ -146,12 +161,14 @@ def _catalogue(rng: np.random.Generator, motion: str, rolling: str = "ball") -> 
 
 # --------------------------------------------------------------------------- the scene
 def build(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
-          rolling: str = "ball"):
+          rolling: str = "ball", sensing: str = "depth", color_source: str = "sharp"):
     """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw / roll) overrides the
     seed's choice. ``camera``: "overhead" (on a gantry above the work, looking straight down) or "base"
     (on a mast fixed to the robot's pedestal, looking out over the work at an angle — no gantry; it stays
     put because the base does). The camera choice doesn't change the scene's random draws. ``rolling`` (roll
-    only): what is rolled along the table, "ball" or "bottle" (on its side)."""
+    only): what is rolled along the table, "ball" or "bottle" (on its side). ``sensing``: how the camera
+    locates the parts, from its "depth" image or its "color" image alone (belt and roll only); ``color_source``
+    (colour only): "sharp" frames, or the full emulated "d435" colour stream. Neither changes the random draws."""
     from .cell import Cell
     from .commands import CommandStack
     from .scenes import Scene
@@ -162,6 +179,9 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
         raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
     if rolling not in ("ball", "bottle"):
         raise ValueError("rolling must be 'ball' or 'bottle'")
+    why = sensing_problem(motion, sensing, color_source)
+    if why:
+        raise ValueError(why)
     cell = Cell(name=f"Moving parts ({motion}) · seed {seed}")
     run = CommandStack(cell).run
     ped = run("add_object", {"item": "pedestal_low"})["id"]
@@ -191,6 +211,7 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     task = {"template": "moving", "seed": int(seed), "motion": motion, "robot": rob, "table": table,
             "instruction": (INSTRUCTIONS[motion] if not (motion == "roll" and rolling == "bottle") else
                             "pick up the rolling bottles and lay them down on the table"),
+            "sensing": sensing, "color_source": color_source,
             "rolling": rolling if motion == "roll" else None, "products": [p.__dict__ | {"size": list(p.size), "colour": list(p.colour)}
                                                               for p in products]}
     if motion == "belt":
@@ -268,8 +289,20 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     prog["steps"] = [P.make_step("track_pick", "track1", motion=motion, table=table, camera=cam,
                                  conveyor=task.get("conveyor"), surface=task.get("surface"),
                                  zone=task["zone"], products=task["products"],
-                                 launches=launches, seed=int(seed))]
+                                 launches=launches, seed=int(seed), sensing=sensing, color_source=color_source)]
     return Scene(cell, task)
+
+
+def sensing_problem(motion: str, sensing: str, color_source: str = "sharp") -> str | None:
+    """Why this way of sensing can't work for these parts (None: it can)."""
+    if sensing not in SENSING:
+        return f"sensing must be one of {', '.join(SENSING)}"
+    if color_source not in COLOR_SOURCES:
+        return f"color_source must be one of {', '.join(COLOR_SOURCES)}"
+    if sensing == "color" and motion not in COLOR_MOTIONS:
+        return ("Thrown parts can't be tracked from the colour image yet (their flight is too short for the range "
+                "to settle from how big they look): catching them needs the depth camera")
+    return None
 
 
 def _yaw_quat(yaw: float, tilt: tuple[float, float] = (0.0, 0.0)) -> list[float]:
@@ -358,6 +391,8 @@ class Detection:
     tilt: float                   # top face tilt (rad)
     face: np.ndarray | None = None        # middle of the top face
     normal: np.ndarray | None = None      # top face normal
+    cov: np.ndarray | None = None         # the centre's own measurement covariance (3×3, m²) — the colour
+                                          # camera's: stretched along the line of sight; None: the track's R_MEAS
 
 
 class Perception:
@@ -768,6 +803,8 @@ class Track:
         self.supports = supports
         self.x = np.r_[det.centre, 0.0, 0.0, 0.0]
         self.P = np.diag([0.004 ** 2] * 3 + [1.5 ** 2] * 3)
+        if det.cov is not None:
+            self.P[:3, :3] = det.cov
         self.t = det.t
         self.yaw = np.array([det.yaw if det.yaw is not None else 0.0, 0.0])
         self.Py = np.diag([0.05 ** 2, 6.0 ** 2])
@@ -777,6 +814,7 @@ class Track:
         self.flying = True
         self.first = det.t
         self.truth: str | None = None         # for scoring only
+        self.skipped = 0                      # measurements in a row left out as outliers (colour only)
 
     def supported(self, x=None) -> bool:
         x = self.x if x is None else x
@@ -839,9 +877,16 @@ class Track:
         self.predict(det.t)
         nx = len(self.x)
         H = np.hstack([np.eye(3), np.zeros((3, nx - 3))])
-        R = np.diag(self.R_MEAS) ** 2
+        R = det.cov if det.cov is not None else np.diag(self.R_MEAS) ** 2
         y = det.centre - H @ self.x
         S = H @ self.P @ H.T + R
+        if det.cov is not None and self.n >= 10:
+            # outlier gate: is this measurement plausible, given how sure the track and the camera both are?
+            if float(y @ np.linalg.solve(S, y)) > GATE_CHI2 and self.skipped < GATE_SKIPS:
+                self.skipped += 1
+                self.last_seen = det.t                # still in view: it is the measurement that is off
+                return
+            self.skipped = 0
         K = self.P @ H.T @ np.linalg.inv(S)
         self.x = self.x + K @ y
         self.P = (np.eye(nx) - K @ H) @ self.P
@@ -886,6 +931,8 @@ class RollTrack(Track):
             self.R_MEAS = (0.003, 0.003, 0.0015)
         self.x = np.r_[det.centre, np.zeros(6)]
         self.P = np.diag([0.004 ** 2] * 3 + [1.5 ** 2] * 3 + [0.6 ** 2] * 3)
+        if det.cov is not None:
+            self.P[:3, :3] = det.cov
 
     @property
     def radius(self) -> float:
@@ -952,7 +999,7 @@ class RollTrack(Track):
             dt = det.t - self.t
             v = (det.centre - self.x[:3]) / dt
             v[2] = 0.0
-            sr = np.array(self.R_MEAS)
+            sr = np.sqrt(np.diag(det.cov)) if det.cov is not None else np.array(self.R_MEAS)
             self.x = np.r_[det.centre, v, np.zeros(3)]
             self.P = np.diag(np.r_[sr ** 2, 2 * sr ** 2 / dt ** 2, [0.6 ** 2] * 3])
             self.t = det.t
@@ -1016,7 +1063,7 @@ class Servo:
 
     def __init__(self, q0, vmax):
         self.q = np.array(q0, float)
-        self.qd = np.zeros(6)
+        self.qd = np.zeros_like(self.q)
         self.vmax = np.asarray(vmax, float)
         self.amax = JOINT_ACC
 
@@ -1151,10 +1198,26 @@ class Episode:
         self.fps = fps or (30 if self.motion == "belt" else 60)
         self.latency = latency
         self.on_frame = on_frame
+        self.color = None                   # sim/d435.D435Color: the camera's colour stream (only rendered when set)
         rng = np.random.default_rng([int(self.task["seed"] if seed is None else seed), 99])
-        if size is None:
-            size = {"belt": (320, 240), "roll": (480, 360)}.get(self.motion, (400, 300))
-        self.percep = Perception(self.eng, self.task["camera"], self.products, size, noise_mm, rng)
+        self.sensing = self.task.get("sensing") or "depth"
+        self.color_source = self.task.get("color_source") or "sharp"
+        why = sensing_problem(self.motion, self.sensing, self.color_source)
+        if why:
+            raise ValueError(why)
+        self._color_frame = -1              # "d435": the last stream frame looked at
+        if self.sensing == "color":
+            from . import color_track, d435
+            self.percep = color_track.ColorPerception(self.eng, self.task["camera"], self.products,
+                                                      self.color_source, rng)
+            self.percep.in_air = self.motion in ("fall", "throw")
+            self.fps = fps or self.percep.spec.fps
+            if self.color_source == "d435":
+                self.color = d435.D435Color(self.eng, self.task["camera"])
+        else:
+            if size is None:
+                size = {"belt": (320, 240), "roll": (480, 360)}.get(self.motion, (400, 300))
+            self.percep = Perception(self.eng, self.task["camera"], self.products, size, noise_mm, rng)
         self.gr = self.eng.gripper(self.rid)
         self.up = self.motion not in ("belt", "roll")
         tb = self.cell.get(self.task["table"])
@@ -1197,8 +1260,9 @@ class Episode:
         R0 = self.kin.forward(self.q_ready)
         self._ready_yaw = math.atan2(R0[1, 1], R0[0, 1])
         self.servo = Servo(self.q_ready, self.vmax)
-        self.eng.set_robot_joints(self.rid, self.q_ready, np.zeros(6))
+        self.eng.set_robot_joints(self.rid, self.q_ready, np.zeros_like(self.q_ready))
         self.q_ik = self.q_ready.copy()
+        self._qd_ff = np.zeros_like(self.q_ready)
         self._target = None                 # callable t -> (q or T, kind, twist)
         self._fingers = self.eng._grip[self.rid]["fingers"]
         self._finger_tgt = self.gr.stroke / 2
@@ -1302,7 +1366,7 @@ class Episode:
         res = self.kin.inverse(PL._pose_vec(T), q_init=prefer, max_iter=25)
         if res.success:
             q = PL._unwrap(res.q, prefer, self.kin)
-            if self.kin.in_limits(q) and PL._back_reach(q) <= 0:
+            if self.kin.in_limits(q) and PL._back_reach(self.kin, q) <= 0:
                 return q
         if fast:
             return None
@@ -1325,7 +1389,18 @@ class Episode:
         while self._li < len(self.launches) and self.launches[self._li]["t"] <= t:
             self._launch(self.launches[self._li])
             self._li += 1
-        if t >= self._next_frame - 1e-9:
+        if self.color is not None:                  # the D435 colour stream, while someone watches it
+            self.color.on_step(t)
+        if self.sensing == "color" and self.color_source == "d435":
+            fr = self.color.latest                  # a frame off the stream: its last row has been read out
+            if fr is not None and fr.index != self._color_frame:
+                self._color_frame = fr.index
+                dets = self.percep.detect_frame(fr)
+                self._pending.append((t + self.latency, dets, fr.timestamp))
+                self.frames += 1
+                if self.on_frame is not None:
+                    self.on_frame(self)
+        elif t >= self._next_frame - 1e-9:
             self._next_frame += 1.0 / self.fps
             dets = self.percep.frame()
             self._pending.append((t + self.latency, dets, t))
@@ -1501,7 +1576,7 @@ class Episode:
         kind, val, vel = self._target(t)
         if kind == "q":
             self.q_ik = np.asarray(val, float)
-            self._qd_ff = np.asarray(vel, float) if vel is not None else np.zeros(6)
+            self._qd_ff = np.asarray(vel, float) if vel is not None else np.zeros_like(self.q_ik)
             return
         q = self._ik(val)
         if q is None:
@@ -1510,7 +1585,7 @@ class Episode:
             # drifting on, down into the part it had just put on the table
             self._ik_misses += 1
             if self._ik_misses >= 3:
-                self._qd_ff = np.zeros(6)
+                self._qd_ff = np.zeros_like(self.q_ik)
             return
         self._ik_misses = 0
         self.q_ik = q
@@ -1518,7 +1593,7 @@ class Episode:
             J = self.kin.jacobian(q)
             self._qd_ff = np.clip(np.linalg.lstsq(J, vel, rcond=1e-3)[0], -self.vmax, self.vmax)
         else:
-            self._qd_ff = np.zeros(6)
+            self._qd_ff = np.zeros_like(q)
 
     # primitives -------------------------------------------------------------
     def _joint_move(self, q1, speed: float = 0.8):
@@ -1932,7 +2007,7 @@ class Episode:
                 q = None
                 for sgn in (1.0, -1.0):
                     seed = self.q_ready.copy()
-                    seed[5] += sgn * _wrap(yaw - self._ready_yaw, 2 * math.pi)
+                    seed[-1] += sgn * _wrap(yaw - self._ready_yaw, 2 * math.pi)
                     q = self._solve(T, prefer=seed, fast=True)
                     if q is not None:
                         break
@@ -2158,9 +2233,9 @@ class Episode:
 
 
 def run(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
-        rolling: str = "ball", **kw) -> Result:
+        rolling: str = "ball", sensing: str = "depth", color_source: str = "sharp", **kw) -> Result:
     """Build a scene and run it headless."""
-    sc = build(seed, motion, count, camera, rolling)
+    sc = build(seed, motion, count, camera, rolling, sensing, color_source)
     return Episode(sc, **kw).run()
 
 
@@ -2186,7 +2261,8 @@ def task_from_cell(cell, rid: str | None, step: dict) -> dict:
     task = {"template": "moving", "seed": int(step.get("seed", 0)), "motion": motion, "robot": rid,
             "table": step["table"], "camera": step["camera"], "zone": step.get("zone") or {"centre": [0.75, 0.0, 0.95]},
             "products": step.get("products") or [], "launches": step.get("launches") or [],
-            "instruction": INSTRUCTIONS[motion]}
+            "instruction": INSTRUCTIONS[motion], "sensing": step.get("sensing") or "depth",
+            "color_source": step.get("color_source") or "sharp"}
     if not task["products"] or not task["launches"]:
         raise ValueError("No parts to send in — load a moving-parts scene (load_random_scene template='moving')")
     missing = [l["part"] for l in task["launches"] if cell.objects.get(l["part"]) is None]
@@ -2226,7 +2302,7 @@ def check(cell, rid: str | None, step: dict) -> str | None:
         return f"A part is {widest * 1000:.0f} mm across — the {g.title} opens to {g.stroke * 1000:.0f} mm"
     if task["motion"] == "belt" and not cell.get(task["conveyor"]).params.get("free"):
         return "The belt has an end stop — moving-part picking needs a free-running belt"
-    return None
+    return sensing_problem(task["motion"], task["sensing"], task["color_source"])
 
 
 class Live:
@@ -2269,6 +2345,7 @@ class Live:
         ep = self.ep
         res = self.result or ep.result
         out = {"running": not self.done, "doing": ep.status if not self.done else "Done", "motion": ep.motion,
+               "sensing": ep.sensing + (f" ({ep.color_source})" if ep.sensing == "color" else ""),
                "parts": len(res.parts), "launched": ep._li, "placed": res.placed, "outcomes": res.counts(),
                "tracks": [self._track(tr) for tr in ep.tracker.tracks], "sim_s": round(self.t, 1)}
         if self.done and self.result is not None:

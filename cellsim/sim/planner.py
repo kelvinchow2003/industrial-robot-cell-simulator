@@ -87,7 +87,7 @@ def _unwrap(q: np.ndarray, ref: np.ndarray, kin: Kinematics) -> np.ndarray:
     """Pick the 2π-equivalent of each joint closest to ``ref`` that is still in limits
     (IK wraps to (-π, π]; a path must not jump a full turn between samples)."""
     out = q.copy()
-    for j in range(6):
+    for j in range(len(q)):
         cand = ref[j] + math.remainder(q[j] - ref[j], 2 * math.pi)
         if kin.q_min[j] <= cand <= kin.q_max[j]:
             out[j] = cand
@@ -111,7 +111,7 @@ class Reach:
 
 
 def _shoulder(kin: Kinematics) -> np.ndarray:
-    return kin.fk_frames(np.zeros(6))[2][:3, 3]
+    return kin.fk_frames(np.zeros(kin.dof))[2][:3, 3]
 
 
 def _assess(kin: Kinematics, q: np.ndarray, T: np.ndarray, reach_m: float) -> Reach:
@@ -121,7 +121,7 @@ def _assess(kin: Kinematics, q: np.ndarray, T: np.ndarray, reach_m: float) -> Re
     hit = singularity.check(kin, q, _WARN_LIMITS)
     if hit is not None:
         return Reach(WARN, f"Close to a singularity — {_plain_sing(hit)}", q)
-    if _back_reach(q) > 0:
+    if _back_reach(kin, q) > 0:
         return Reach(WARN, "The arm has to reach back over itself here — bring the target closer to the robot", q)
     flange = T[:3, 3] - T[:3, 2] * kin._tcp[2, 3]
     stretch = np.linalg.norm(flange - _shoulder(kin)) / reach_m
@@ -148,18 +148,33 @@ def _seeds(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray)
     faced[0] = home[0] + math.remainder(turn, 2 * math.pi)
     faced_p = faced.copy()
     faced_p[0] = prefer[0] + math.remainder(faced[0] - prefer[0], 2 * math.pi)
+    if not getattr(kin, "is_ur", True):
+        # joint 1 of an FR3 stops at ±157°: turning "the other way round" is out of range there
+        for s_ in (faced, faced_p):
+            s_[0] = float(np.clip(s_[0], kin.q_min[0], kin.q_max[0]))
     return [prefer, faced_p, faced, home]
 
 
 #: shoulder-lift band (rad) of a normal "reach forward" posture: from straight up and back a bit
 #: (-155°) to a little below horizontal forward (+20°); outside it the arm reaches back over itself
 _SHOULDER_BAND = (math.radians(-155), math.radians(20))
+#: the same on a Franka FR3, whose joint 2 is 0 with the upper arm straight up and positive leaning
+#: forward: leaning back more than ~50° is reaching back over itself
+_SHOULDER_BAND_FR3 = (math.radians(-50), math.radians(105))
+
+#: IK cost weights per joint (continuity): big joints cost more to swing
+_WEIGHTS = {6: [1.5, 1.2, 1.0, 0.6, 0.6, 0.3], 7: [1.5, 1.2, 1.0, 1.0, 0.6, 0.6, 0.3]}
 
 
-def _back_reach(q) -> float:
+def _band(kin) -> tuple[float, float]:
+    return _SHOULDER_BAND if getattr(kin, "is_ur", True) else _SHOULDER_BAND_FR3
+
+
+def _back_reach(kin, q) -> float:
     """How far (rad) the shoulder is outside the normal reach-forward band (0 = inside)."""
-    a = math.remainder(float(q[1]) - (_SHOULDER_BAND[0] + _SHOULDER_BAND[1]) / 2, 2 * math.pi)
-    return max(0.0, abs(a) - (_SHOULDER_BAND[1] - _SHOULDER_BAND[0]) / 2)
+    lo, hi = _band(kin)
+    a = math.remainder(float(q[1]) - (lo + hi) / 2, 2 * math.pi)
+    return max(0.0, abs(a) - (hi - lo) / 2)
 
 
 #: a posture within this much (rad) of the band's edge costs extra: a short move from there (the
@@ -167,10 +182,18 @@ def _back_reach(q) -> float:
 _EDGE = math.radians(18)
 
 
-def _band_margin(q) -> float:
+def _band_margin(kin, q) -> float:
     """How far (rad) the shoulder is inside the reach-forward band (0 = on or past its edge)."""
-    a = math.remainder(float(q[1]) - (_SHOULDER_BAND[0] + _SHOULDER_BAND[1]) / 2, 2 * math.pi)
-    return max(0.0, (_SHOULDER_BAND[1] - _SHOULDER_BAND[0]) / 2 - abs(a))
+    lo, hi = _band(kin)
+    a = math.remainder(float(q[1]) - (lo + hi) / 2, 2 * math.pi)
+    return max(0.0, (hi - lo) / 2 - abs(a))
+
+
+def _wrist_healthy(kin, q) -> bool:
+    """Well away from a wrist singularity (UR: joint 5 > 15° from 0; others: a dexterous Jacobian)."""
+    if getattr(kin, "is_ur", True):
+        return singularity.wrist_margin(q) > 15
+    return singularity.sigma_min(kin, q) > 0.08
 
 
 def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
@@ -186,16 +209,16 @@ def solve(kin: Kinematics, T: np.ndarray, prefer: np.ndarray, home: np.ndarray,
         if not kin.in_limits(q):
             continue
         # continuity first; a little bonus for dexterity
-        cost = float(np.sum(np.abs(q - prefer) * [1.5, 1.2, 1.0, 0.6, 0.6, 0.3]))
+        cost = float(np.sum(np.abs(q - prefer) * _WEIGHTS.get(len(q), 1.0)))
         cost -= 2.0 * min(singularity.sigma_min(kin, q), 0.2)
         # avoid reaching back over the shoulder (upper arm past horizontal): it sweeps the
         # whole cell and is never how a UR is taught
-        back = _back_reach(q)
-        cost += 4.0 + 10.0 * back if back > 0 else 8.0 * max(0.0, _EDGE - _band_margin(q))
+        back = _back_reach(kin, q)
+        cost += 4.0 + 10.0 * back if back > 0 else 8.0 * max(0.0, _EDGE - _band_margin(kin, q))
         if cost < best_cost:
             best, best_cost = q, cost
-        if k == 0 and (quick or (np.max(np.abs(q - prefer)) < 0.8 and singularity.wrist_margin(q) > 15
-                                 and _band_margin(q) >= _EDGE)):
+        if k == 0 and (quick or (np.max(np.abs(q - prefer)) < 0.8 and _wrist_healthy(kin, q)
+                                 and _band_margin(kin, q) >= _EDGE)):
             break                     # the warm start landed nearby on a healthy branch: take it
     return best
 
@@ -269,7 +292,7 @@ class Plan:
     robot: str
     steps: list[StepPlan] = field(default_factory=list)
     times: np.ndarray = field(default_factory=lambda: np.zeros(1))
-    q: np.ndarray = field(default_factory=lambda: np.zeros((1, 6)))
+    q: np.ndarray = field(default_factory=lambda: np.zeros((1, 6)))     # (samples, joints)
     #: (time, kind, step id, extra): kind "grip" / "release" (extra = box index or None),
     #: "need" (extra = conveyor id: wait here until its photo-eye sees a part)
     events: list[tuple[float, str, str, object]] = field(default_factory=list)
@@ -295,9 +318,9 @@ class Plan:
         """Joint position and velocity at time t (clamped to the ends)."""
         times, q = self.times, self.q
         if len(times) < 2 or t <= times[0]:
-            return q[0].copy(), np.zeros(6)
+            return q[0].copy(), np.zeros(q.shape[1])
         if t >= times[-1]:
-            return q[-1].copy(), np.zeros(6)
+            return q[-1].copy(), np.zeros(q.shape[1])
         i = int(np.searchsorted(times, t, side="right")) - 1
         h = times[i + 1] - times[i]
         a = (t - times[i]) / h
@@ -365,7 +388,7 @@ def _linear_segment(kin: Kinematics, q0, T0, T1, v: float, home) -> tuple[np.nda
     if hit is not None:
         return hit[0].copy() if hit[0] is not None else None, hit[1]
     s_all = _trap_s(n, acc)
-    out = np.zeros((n, 6))
+    out = np.zeros((n, len(q0)))
     # IK every IK_EVERY samples (and the last one); joints interpolated between — a
     # few cm apart at most, so the tool stays within a fraction of a mm of the line
     solve_at = sorted(set(range(IK_EVERY - 1, n, IK_EVERY)) | {n - 1})
@@ -1057,6 +1080,9 @@ def to_urscript(cell: Cell, rid: str, plan: Plan | None = None) -> str:
     frame, joints in radians). The gripper is on standard digital out 0."""
     obj = cell.get(rid)
     entry = ROBOTS[obj.params["model"]]
+    if not entry.is_ur:
+        raise ValueError(f"URScript runs on Universal Robots arms only — {obj.name} is a {entry.maker} "
+                         f"{entry.model}")
     plan = plan or plan_program(cell, rid)
     prog = P.program_of(cell, rid) or P.empty_program()
     speed = P.settings(prog)["speed"]

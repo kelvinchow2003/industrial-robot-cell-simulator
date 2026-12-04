@@ -133,7 +133,7 @@ def rename_cell(name: str) -> dict:
 @server.tool()
 def list_library() -> dict:
     """Everything that can be placed: library items (for add_item) and robot models
-    with payload and reach."""
+    with maker, payload, reach and joint count (UR arms: 6; Franka FR3 'fr3': 7 joints, 3 kg)."""
     return _call("list_library")
 
 
@@ -576,6 +576,18 @@ def get_camera_image(camera: str | None = None, marks: bool = True, width: int =
 
 
 @server.tool()
+def get_d435_image(camera: str | None = None):
+    """The picture an Intel RealSense D435 would give from a camera — its colour stream at 960x540 (69x42 deg,
+    the RGB lens 15 mm from the depth origin), with sensor noise, Bayer demosaicing and YUYV chroma. Omit
+    camera for the moving-parts card's tracking camera. While a moving-parts run plays it is the live 60 fps
+    stream (rolling shutter, motion blur) and this returns the latest frame; otherwise a still of the cell.
+    Depth is not emulated (the robot's depth is taken as calibrated)."""
+    _, res = _raw("get_d435_image", {"camera": camera})
+    img = Image(data=base64.b64decode(res["png_base64"]), format="png")
+    return [img, {k: res[k] for k in ("camera", "mode", "frame", "timestamp_s", "sensor")}]
+
+
+@server.tool()
 def ai_pick(instruction: str, robot: str | None = None, camera: str | None = None, planner: str = "auto",
             part: str | None = None, target: str | None = None, reason: str = "", step: str | None = None) -> dict:
     """Add an AI pick card: "pick the red can and put it on the pallet". A vision planner looks through
@@ -696,7 +708,8 @@ def jog_tool(x_mm: float, y_mm: float, z_mm: float, yaw_deg: float = 0, robot: s
 
 @server.tool()
 def set_robot_joints(joints_deg: list[float], robot: str | None = None) -> dict:
-    """Put the arm in a pose given as 6 joint angles in degrees (base, shoulder, elbow, wrist 1-3)."""
+    """Put the arm in a pose given as joint angles in degrees: 6 on a UR (base, shoulder, elbow,
+    wrist 1-3), 7 on a Franka FR3 (joints 1-7, within its joint ranges)."""
     args: dict = {"q": [math.radians(v) for v in joints_deg]}
     if robot:
         args["robot"] = robot
@@ -744,10 +757,15 @@ def add_wait(seconds: float, robot: str | None = None, index: int | None = None)
 @server.tool()
 def edit_step(step: str, x_mm: float | None = None, y_mm: float | None = None, z_mm: float | None = None,
               motion: str | None = None, speed_pct: float | None = None, seconds: float | None = None,
-              relative_to: str | None = None, title: str | None = None) -> dict:
+              relative_to: str | None = None, title: str | None = None, sensing: str | None = None,
+              color_source: str | None = None) -> dict:
     """Change a program step (ids from get_program). x/y/z move its waypoint (cell mm; omitted ones
     keep their value); relative_to re-ties it to another object ('cell' for none) without moving it;
-    motion 'free' / 'straight'; speed_pct 5-100; seconds for a Wait."""
+    motion 'free' / 'straight'; speed_pct 5-100; seconds for a Wait.
+    A moving-parts card: sensing 'depth' (the camera's depth image) or 'color' (its colour image alone: the
+    calibrated camera's rays meet the surface each part rests on; belt and rolling parts only — not parts in
+    the air); color_source 'sharp' (each frame rendered at its instant; fast) or 'd435' (the emulated RealSense
+    D435 colour stream, 960x540 at 60 fps with rolling shutter and motion blur; slower)."""
     args: dict = {"step": step}
     if any(v is not None for v in (x_mm, y_mm, z_mm)):
         prog = _raw("get_program", {})[1]["programs"]
@@ -760,7 +778,8 @@ def edit_step(step: str, x_mm: float | None = None, y_mm: float | None = None, z
         args["motion"] = _motion(motion)
     if speed_pct is not None:
         args["speed"] = speed_pct / 100
-    for k, v in (("seconds", seconds), ("ref", relative_to), ("title", title)):
+    for k, v in (("seconds", seconds), ("ref", relative_to), ("title", title), ("sensing", sensing),
+                 ("color_source", color_source)):
         if v is not None:
             args[k] = v
     return _call("execute", command="update_step", args=args)
@@ -824,7 +843,8 @@ def get_report() -> dict:
 
 @server.tool()
 def export_urscript(robot: str | None = None, path: str | None = None) -> dict:
-    """The robot's program as URScript for a real UR controller (vacuum on digital out 0). With
+    """The robot's program as URScript for a real UR controller (vacuum on digital out 0) — UR
+    arms only. With
     `path`, also writes a .script file."""
     return _call("export_urscript", robot=robot, path=path)
 
@@ -864,7 +884,8 @@ def list_scene_templates() -> dict:
 
 @server.tool()
 def load_random_scene(template: str = "pick_place", seed: int = 0, family: str = "mixed",
-                      grasp_noise_mm: float = 0, camera: str = "overhead", rolling: str = "ball") -> dict:
+                      grasp_noise_mm: float = 0, camera: str = "overhead", rolling: str = "ball",
+                      sensing: str = "depth", color_source: str = "sharp") -> dict:
     """Replace the cell with one random training scene (undoable): a UR10e with a contact-mode gripper,
     parts on a table, a second table, a table camera, a wrist camera and the teacher's pick & place.
     template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
@@ -882,11 +903,15 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
     mast fixed to the robot's pedestal, looking out over the work at an angle; the arm can hide parts).
     rolling (family='roll'): 'ball' (the default) or 'bottle' — PET bottles rolled on their side; the camera
     finds each one's axis and centre, the jaw closes across it, and it is laid down squared on the table.
+    sensing (template='moving'): 'depth' (the default) or 'color' — the parts are located from the camera's
+    colour image alone (calibrated rays onto the belt / table, each product's known size and colour); belt
+    and roll only. color_source: 'sharp' (fast) or 'd435' (the emulated RealSense D435 colour stream at 60 fps,
+    rolling shutter and motion blur; slower). edit_step changes both on an existing card.
     The same template + seed always gives the same scene. run_program plays it; render_view or
     get_camera_image shows it."""
     return _call("execute", command="random_scene",
                  args={"template": template, "seed": seed, "family": family, "grasp_noise_mm": grasp_noise_mm,
-                       "camera": camera, "rolling": rolling})
+                       "camera": camera, "rolling": rolling, "sensing": sensing, "color_source": color_source})
 
 
 @server.tool()

@@ -12,7 +12,7 @@ Methods (all params/results are JSON):
     load_cell{path}, export_mjcf{path}, get_program{robot}, check_reach{robot, pos, rpy},
     run_program{seconds}, get_report, export_urscript{robot, path},
     preview_pallet{pallet, source | item, pattern, layers, gap, overhang, layout, layout_even},
-    list_cameras, get_camera_image{camera, width, height, marks}, ai_pick{instruction, robot, camera, planner,
+    list_cameras, get_camera_image{camera, width, height, marks}, get_d435_image{camera}, ai_pick{instruction, robot, camera, planner,
     part, target, reason, step, index},
     list_scene_templates, generate_dataset{name, episodes, template, family, seed, grasp_noise_mm,
     keep_failures, fps, width, height, cameras, workers, wait}, dataset_job, stop_dataset_job,
@@ -97,8 +97,8 @@ class Dispatcher:
         load_parts()
         return {"items": [{"item": i.key, "title": i.title, "category": i.category, "kind": i.kind,
                            "about": i.subtitle} for i in ITEMS if i.kind != "gripper"],
-                "robots": [{"model": m, "payload_kg": e.payload_kg, "reach_mm": round(e.reach_m * 1000)}
-                           for m, e in ROBOTS.items()],
+                "robots": [{"model": m, "maker": e.maker, "payload_kg": e.payload_kg,
+                            "reach_mm": round(e.reach_m * 1000), "joints": e.dof} for m, e in ROBOTS.items()],
                 "grippers": [_gripper_row(g) for g in GRIPPERS.values()],
                 "materials": list(MATERIALS)}
 
@@ -253,6 +253,35 @@ class Dispatcher:
                     "marks": legend}
         fr = vision.capture(eng, cameras.resolve(self.session.cell, camera), width, height)
         return {"camera": fr.camera, "png_base64": base64.b64encode(fr.png()).decode("ascii")}
+
+    def m_get_d435_image(self, camera: str | None = None) -> dict:
+        """The picture a RealSense D435 would give from a camera (default: the moving-parts card's tracking
+        camera): its colour stream, 960 × 540. While a moving-parts run plays, the stream runs at 60 fps with
+        rolling shutter and motion blur and this returns its latest frame; otherwise a still of the cell."""
+        from ..sim import d435
+        s = self.session
+        live = s.live
+        ep = getattr(live, "ep", None) if live is not None else None
+        ep = ep if ep is not None and hasattr(ep, "tracker") else None
+        if camera is None:
+            card = s.track_card()
+            camera = card[1].get("camera") if card else None
+        if camera is None:
+            raise ValueError("Which camera? This cell has no moving-parts card (pass camera=<camera id>)")
+        if ep is not None and camera == ep.task["camera"] and not live.done:
+            if ep.color is None:                         # stream from the next frame on
+                ep.color = d435.D435Color(ep.eng, camera)
+            fr, mode = ep.color.latest, "stream"
+            if fr is None:
+                fr, mode = d435.still(ep.eng, camera), "still (the stream's first frame is on its way)"
+        else:
+            fr, mode = d435.still(s.engine, camera), "still"
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.fromarray(fr.rgb()).save(buf, "PNG")
+        return {"camera": camera, "png_base64": base64.b64encode(buf.getvalue()).decode("ascii"), "mode": mode,
+                "frame": fr.index, "timestamp_s": round(fr.timestamp, 4), "sensor": d435.Spec().to_dict()}
 
     def m_ai_pick(self, instruction: str = "", robot: str | None = None, camera: str | None = None,
                   planner: str = "auto", part: str | None = None, target: str | None = None, reason: str = "",

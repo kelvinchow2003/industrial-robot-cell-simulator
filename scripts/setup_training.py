@@ -25,7 +25,7 @@ def run(*cmd) -> None:
 
 
 def main() -> None:
-    py = VENV / "Scripts" / "python.exe"
+    py = VENV / "Scripts" / "python.exe" if sys.platform == "win32" else VENV / "bin" / "python"
     if not py.exists():
         run(sys.executable, "-m", "venv", VENV)
     run(py, "-m", "pip", "install", "--upgrade", "pip")

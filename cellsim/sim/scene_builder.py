@@ -263,7 +263,7 @@ def build_spec(cell: Cell) -> tuple[mujoco.MjSpec, BuildInfo]:
                 g.conaffinity = 0
         joint_names = [j.name for j in child.joints]       # arm only: read BEFORE the gripper is added,
         actuator_names = [a.name for a in child.actuators]  # and before attach renames them in place
-        gb = add_gripper(child, obj.params)
+        gb = add_gripper(child, obj.params, flange_body=entry.flange_body)
         if obj.params.get("wrist_camera"):                      # beside the gripper, looking at the TCP
             from .grippers import of_robot
             p, R = cameras.wrist_rotation(of_robot(obj.params).length)

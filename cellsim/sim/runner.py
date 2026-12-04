@@ -132,7 +132,7 @@ class ProgramRunner:
                 i += 1
             self._next[rid] = i
             q, qd = plan.at(c)
-            engine.set_robot_joints(rid, q, np.zeros(6) if hold else qd)
+            engine.set_robot_joints(rid, q, np.zeros_like(q) if hold else qd)
             if hold:
                 self._clock[rid] = c
                 self._waited[rid] += dt

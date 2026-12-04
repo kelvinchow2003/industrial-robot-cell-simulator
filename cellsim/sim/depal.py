@@ -482,7 +482,7 @@ class Episode:
 
     def hold_still(self, seconds: float):
         q = self.eng.robot_joints(self.rid)
-        yield from self.advance(seconds, control=lambda e: e.set_robot_joints(self.rid, q, np.zeros(6)))
+        yield from self.advance(seconds, control=lambda e: e.set_robot_joints(self.rid, q, np.zeros_like(q)))
 
     def _settle(self, max_s: float):
         """Hold the arm still until every box is still (or ``max_s``)."""
@@ -719,7 +719,7 @@ class Episode:
 
         def ctl(e):
             q, qd = plan.at(min(e.time - t0, dur))
-            e.set_robot_joints(rid, q, qd if e.time - t0 < dur else np.zeros(6))
+            e.set_robot_joints(rid, q, qd if e.time - t0 < dur else np.zeros_like(q))
         step = 0.1
         while eng.time - t0 < dur - 1e-9:
             yield from self.advance(min(step, dur - (eng.time - t0)), control=ctl)

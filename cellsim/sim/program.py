@@ -113,7 +113,9 @@ def make_step(stype: str, sid: str, **kw) -> dict:
                     conveyor=kw.get("conveyor"), surface=kw.get("surface"), zone=kw.get("zone"),
                     products=kw.get("products") or [],
                     launches=kw.get("launches") or [], noise_mm=float(kw.get("noise_mm", 1.5)),
-                    seed=int(kw.get("seed", 0)))
+                    seed=int(kw.get("seed", 0)),
+                    # how the camera locates the parts: "depth", or "color" (its colour image alone, calibrated)
+                    sensing=str(kw.get("sensing") or "depth"), color_source=str(kw.get("color_source") or "sharp"))
         return step
     if stype == "palletize":
         from .pallet_pattern import DEFAULT_SPEC
@@ -259,6 +261,7 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
         elif s["type"] == "track_pick":
             d.update(motion=s.get("motion"), parts=len(s.get("launches") or []), table=s.get("table"),
                      camera=s.get("camera"), conveyor=s.get("conveyor"), depth_noise_mm=s.get("noise_mm"),
+                     sensing=s.get("sensing") or "depth", color_source=s.get("color_source") or "sharp",
                      summary=track_summary(cell, s))
         elif s["type"] == "palletize":
             d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
@@ -323,6 +326,8 @@ def track_summary(cell: Cell, step: dict) -> str:
     n = len(step.get("launches") or [])
     how = {"belt": "on a running belt", "fall": "falling", "throw": "thrown",
            "roll": "rolling"}.get(step.get("motion"), "")
+    if step.get("sensing") == "color":
+        return f"{n} parts {how} · located in the camera's colour image"
     return f"{n} parts {how} · seen by a static depth camera"
 
 

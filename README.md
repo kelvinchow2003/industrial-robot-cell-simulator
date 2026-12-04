@@ -16,12 +16,14 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements.txt
 ```
 
-The robot models in `assets/robots/` (UR3e, UR5e, UR10e, UR16e, UR20, UR30) and
-the library thumbnails are committed. To regenerate them from UR's meshes (as kept
-in the UR GUI Simulator repo):
+The robot models in `assets/robots/` (UR3e, UR5e, UR10e, UR16e, UR20, UR30, and the
+7-joint Franka Research 3) and the library thumbnails are committed. To regenerate them
+from UR's meshes (as kept in the UR GUI Simulator repo) and MuJoCo Menagerie's
+`franka_fr3`:
 
 ```bash
 .venv/Scripts/python.exe scripts/build_ur_mjcf.py --src "<UR GUI Simulator>/assets"
+.venv/Scripts/python.exe scripts/build_fr3_mjcf.py --src "<mujoco_menagerie>/franka_fr3"
 .venv/Scripts/python.exe scripts/build_thumbnails.py
 ```
 

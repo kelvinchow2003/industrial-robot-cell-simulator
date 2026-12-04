@@ -31,7 +31,7 @@ SUPPORT_KINDS = ("pedestal", "table", "pallet", "conveyor", "box", "tray", "bag"
 
 #: approximate base radius per robot model (m) — for footprints & guides
 ROBOT_BASE_RADIUS = {"UR3e": 0.064, "UR5e": 0.075, "UR10e": 0.095, "UR16e": 0.095,
-                     "UR20": 0.123, "UR30": 0.123}
+                     "UR20": 0.123, "UR30": 0.123, "FR3": 0.11}
 
 
 def half_extents(kind: str, params: dict) -> tuple[float, float]:

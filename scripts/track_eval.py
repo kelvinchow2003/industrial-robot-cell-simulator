@@ -72,9 +72,12 @@ class Recorder:
             fg = ep.percep.last_fg
             inset = np.zeros((*fg.shape, 3), np.uint8)
             dep = ep.percep.last_depth
-            fin = np.isfinite(dep)
-            dn = np.clip((dep - np.nanmin(dep[fin])) / max(1e-6, np.ptp(dep[fin])), 0, 1)
-            inset[...] = (255 * (1 - dn))[..., None].astype(np.uint8) // 2
+            if dep is None:                            # colour sensing: the colour image, dimmed
+                inset[...] = (np.clip(ep.percep.last_image, 0, 1) * 160).astype(np.uint8)
+            else:
+                fin = np.isfinite(dep)
+                dn = np.clip((dep - np.nanmin(dep[fin])) / max(1e-6, np.ptp(dep[fin])), 0, 1)
+                inset[...] = (255 * (1 - dn))[..., None].astype(np.uint8) // 2
             inset[fg] = [60, 220, 120]
             ii = Image.fromarray(inset).resize((240, 180))
             di = ImageDraw.Draw(ii)
@@ -82,7 +85,10 @@ class Recorder:
             from cellsim.sim import vision
             for tr in ep.tracker.tracks:
                 p, v = tr.state_at(eng.time)
-                px, ok = vision.project(eng, ep.percep.cam, [p, p + v * 0.2], fg.shape[1], fg.shape[0])
+                if hasattr(ep.percep, "eye"):          # colour: the D435 colour lens
+                    px, ok = ep.percep.project([p, p + v * 0.2])
+                else:
+                    px, ok = vision.project(eng, ep.percep.cam, [p, p + v * 0.2], fg.shape[1], fg.shape[0])
                 if ok[0]:
                     u, w = px[0, 0] * sx, px[0, 1] * sy
                     col = (255, 200, 40) if tr.converged else (200, 200, 200)
@@ -112,6 +118,10 @@ def main() -> None:
                     help="tracking camera: on a gantry overhead, or on a mast fixed to the robot base")
     ap.add_argument("--rolling", default="ball", choices=("ball", "bottle"),
                     help="roll: what is rolled along the table")
+    ap.add_argument("--sensing", default="depth", choices=TR.SENSING,
+                    help="locate the parts from the camera's depth image, or its colour image alone")
+    ap.add_argument("--color-source", default="sharp", choices=TR.COLOR_SOURCES,
+                    help="colour sensing: sharp frames, or the full emulated D435 colour stream (slower)")
     ap.add_argument("--video", action="store_true")
     ap.add_argument("--out", default=os.path.join(os.environ.get("TEMP", "."), "cellsim_track_eval"))
     a = ap.parse_args()
@@ -119,8 +129,10 @@ def main() -> None:
     rows = []
     for seed in _seeds(a.seeds):
         t0 = time.perf_counter()
-        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling)
-        rec = Recorder(os.path.join(a.out, f"{a.motion}_{a.rolling + '_' if a.motion == 'roll' else ''}{a.camera}_{seed}.mp4")) if a.video else None
+        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling, a.sensing, a.color_source)
+        tag = (f"{a.motion}_{a.rolling + '_' if a.motion == 'roll' else ''}{a.camera}"
+               f"{'_color_' + a.color_source if a.sensing == 'color' else ''}")
+        rec = Recorder(os.path.join(a.out, f"{tag}_{seed}.mp4")) if a.video else None
         ep = TR.Episode(sc, noise_mm=a.noise, on_frame=None)
         if rec is not None:
             orig = ep._control
@@ -140,15 +152,16 @@ def main() -> None:
             if rec is not None:
                 rec.close()
                 for i, im in enumerate(rec.stills[:8]):
-                    im.save(os.path.join(a.out, f"{a.motion}_{seed}_still{i}.png"))
+                    im.save(os.path.join(a.out, f"{tag}_{seed}_still{i}.png"))
         d["wall_total_s"] = round(time.perf_counter() - t0, 1)
-        with open(os.path.join(a.out, f"{a.motion}_{seed}.json"), "w") as f:
+        with open(os.path.join(a.out, f"{tag}_{seed}.json"), "w") as f:
             json.dump(d, f, indent=1)
         rows.append(d)
         print(json.dumps({k: d.get(k) for k in ("seed", "placed", "parts", "outcomes", "error", "wall_total_s")}),
               flush=True)
     ok = [r for r in rows if "error" not in r]
-    summ = {"motion": a.motion, "seeds": len(rows), "errors": len(rows) - len(ok),
+    summ = {"motion": a.motion, "sensing": a.sensing, "color_source": a.color_source, "camera": a.camera,
+            "seeds": len(rows), "errors": len(rows) - len(ok),
             "placed": sum(r["placed"] for r in ok), "parts": sum(r["parts"] for r in ok)}
     outc: dict[str, int] = {}
     for r in ok:
@@ -159,7 +172,7 @@ def main() -> None:
         meds = [r["tracking"][key]["median"] for r in ok if key in r.get("tracking", {})]
         if meds:
             summ[f"tracking_{key}_median"] = round(float(np.median(meds)), 2)
-    with open(os.path.join(a.out, f"summary_{a.motion}.json"), "w") as f:
+    with open(os.path.join(a.out, f"summary_{tag}.json"), "w") as f:
         json.dump(summ, f, indent=1)
     print("SUMMARY", json.dumps(summ))
 

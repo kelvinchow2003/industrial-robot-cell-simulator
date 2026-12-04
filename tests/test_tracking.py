@@ -294,3 +294,72 @@ def test_lying_bottle_fit_finds_axis_centre_and_product():
 def test_picks_up_rolling_bottles():
     res = TR.run(0, "roll", count=2, rolling="bottle")
     assert res.placed >= 1, res.to_dict()
+
+
+# --------------------------------------------------------------------------- colour-only sensing
+def test_ball_outline_rays_give_its_centre_on_the_plane():
+    """A sphere's outline, seen from a calibrated camera, is a cone of rays each passing at exactly r from the
+    centre. With the centre on the plane one radius above the table, fitting those rays recovers it."""
+    from cellsim.sim import color_track as CT
+    o = np.array([0.1, -0.2, 1.75])
+    r, c = 0.038, np.array([0.95, -0.4, 0.75 + 0.038])
+    ax = (c - o) / np.linalg.norm(c - o)
+    half = math.asin(r / np.linalg.norm(c - o))                       # the outline cone's half-angle
+    e1 = np.cross(ax, [0, 0, 1.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(ax, e1)
+    phis = np.linspace(0, 2 * math.pi, 60, endpoint=False)[:40]       # a third of the outline hidden
+    D = np.array([math.cos(half) * ax + math.sin(half) * (math.cos(p) * e1 + math.sin(p) * e2) for p in phis])
+    D += np.random.default_rng(0).normal(0, 2e-4, D.shape)            # ~0.3 px of edge noise
+    D /= np.linalg.norm(D, axis=1, keepdims=True)
+    ce, rms = CT.fit_ball_on_plane(o, D, r, c[2], c[:2] + [0.03, -0.02])
+    assert np.linalg.norm(ce - c) < 0.002 and rms < 0.001
+
+
+def test_colour_sensing_is_refused_for_parts_in_the_air():
+    assert TR.sensing_problem("roll", "color") is None and TR.sensing_problem("belt", "color") is None
+    assert "depth" in TR.sensing_problem("fall", "color") and "depth" in TR.sensing_problem("throw", "color")
+    assert TR.sensing_problem("roll", "sonar") and TR.sensing_problem("roll", "color", "webcam")
+    with pytest.raises(ValueError, match="air"):
+        TR.build(FALL_SEED, "fall", sensing="color")
+
+
+def test_card_switches_between_depth_and_colour():
+    b = HeadlessBackend()
+    b.call("execute", {"command": "random_scene", "args": {"template": "moving", "seed": 0, "family": "roll",
+                                                          "sensing": "color"}})
+    (step,) = [st for r in b.call("get_program", {})["programs"] for st in r["steps"]]
+    assert step["sensing"] == "color" and step["color_source"] == "sharp" and step["status"] != "bad"
+    b.call("execute", {"command": "update_step", "args": {"step": step["step"], "sensing": "depth"}})
+    (step,) = [st for r in b.call("get_program", {})["programs"] for st in r["steps"]]
+    assert step["sensing"] == "depth"
+    b.call("execute", {"command": "random_scene", "args": {"template": "moving", "seed": FALL_SEED,
+                                                          "family": "fall"}})
+    (step,) = [st for r in b.call("get_program", {})["programs"] for st in r["steps"]]
+    with pytest.raises(Exception, match="depth camera"):
+        b.call("execute", {"command": "update_step", "args": {"step": step["step"], "sensing": "color"}})
+
+
+def test_colour_camera_alone_locates_the_rolling_ball():
+    """No depth: the ball is found in the colour image (its hue), its centre from its outline's rays and the
+    table it rolls on. Within a few millimetres, as good as the depth camera's sphere fit."""
+    sc = TR.build(100, "roll", count=1, sensing="color")
+    assert sc.task["sensing"] == "color"
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    l = ep.launches[0]
+    ep.eng.step(l["t"] + 0.05, control=ep._control)
+    errs, covs = [], []
+    while ep.eng.time < l["t"] + 1.5:
+        ep.eng.step(1 / 60, control=ep._control)
+        dets = ep.percep.frame()
+        c = ep.truth(l["part"])[0]
+        if dets:
+            d = min(dets, key=lambda d: np.linalg.norm(d.centre - c))
+            assert d.product == l["product"] and d.cov is not None
+            errs.append(np.linalg.norm(d.centre - c))
+            covs.append(d.cov)
+    assert len(errs) > 50 and np.median(errs) < 0.003, (len(errs), np.median(errs))
+    # its uncertainty is a few mm, and longer along the line of sight than across it
+    w = np.linalg.eigvalsh(covs[0][:2, :2])
+    assert 0.0005 < math.sqrt(w[0]) <= math.sqrt(w[1]) < 0.01

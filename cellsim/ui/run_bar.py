@@ -148,7 +148,8 @@ class RunBar(QFrame):
         self.knock.clicked.connect(self._knock)
         row.addWidget(self.knock)
         self.cam = QPushButton("👁  Tracking camera", objectName="ghost")
-        self.cam.setToolTip("Watch the tracking camera live: what it sees and what the robot believes about each part")
+        self.cam.setToolTip("Watch the tracking camera live — the picture a RealSense D435 there would give "
+                            "(colour, 960×540 at 60 fps)")
         self.cam.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cam.clicked.connect(self.camera_requested.emit)
         self.cam.setVisible(False)
