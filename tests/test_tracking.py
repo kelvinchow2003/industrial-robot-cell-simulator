@@ -185,6 +185,64 @@ def test_a_ball_rolls_and_slows_as_the_physics_says():
     assert abs(c2[2] - (sc.task["surface_top"] + r)) < 0.004       # on the table, not bouncing
 
 
+def _roll_alone(sc, seconds):
+    """The scene's first ball launched with the robot standing still; its true path (t, centre, velocity)."""
+    ep = TR.Episode(sc)
+    ep._behaviour = iter(())
+    pid = ep.launches[0]["part"]
+    ep.eng.step(ep.launches[0]["t"] + 0.05, control=ep._control)
+    out = []
+    for _ in range(int(seconds / 0.05)):
+        ep.eng.step(0.05, control=ep._control)
+        c, v, _, _ = ep.truth(pid)
+        out.append((ep.eng.time, c.copy(), v.copy()))
+    return ep, out
+
+
+def test_a_tilted_table_curves_the_ball_downhill_as_the_launcher_aimed():
+    """Tilt 0.6° (down towards +x): aimed up the slope, the ball curves down it and stops about where the
+    launcher's own model said (roll_path); the robot isn't told."""
+    sc = TR.build(0, "roll", count=1, tilt=0.6)
+    top = sc.cell.get(sc.task["surface"]).params
+    assert top["tilt"] == 0.6 and "rail" not in top
+    l = sc.task["launches"][0]
+    ep, path = _roll_alone(sc, 6.0)
+    vx = [v[0] for _, _, v in path if np.linalg.norm(v[:2]) > 0.05]
+    assert vx[-1] - vx[0] > 0.05                        # the sideways velocity grows downhill: a curve
+    r = sc.cell.get(l["part"]).params["size"][0] / 2
+    a_rr = TR.roll_decel(l["mu_roll"], r)
+    ang = math.atan2(l["vel"][0], l["vel"][1])
+    rest = TR.roll_path(l["pos"][0], ang, np.linalg.norm(l["vel"][:2]), a_rr, TR.roll_slope_acc(0.6))[-1]
+    # it comes (almost) to rest: the slope is below its rolling resistance. MuJoCo's soft rolling friction
+    # lets it creep on down the slope at ~1 cm/s (a real ball would stop) — see ROLL_TILT_MAX
+    t_stop = next(t for t, _, v in path if np.linalg.norm(v[:2]) < 0.02)
+    assert np.linalg.norm(path[-1][2][:2]) < 0.015
+    c_stop = next(c for t, c, _ in path if t >= t_stop)
+    assert abs(c_stop[0] - rest[0]) < 0.06
+
+
+def test_a_ball_bounces_off_the_rail_back_into_reach():
+    sc = TR.build(0, "roll", count=1, rail=True)
+    rail_x = sc.task["rail"]["x"]
+    ep, path = _roll_alone(sc, 6.0)
+    vx = np.array([v[0] for _, _, v in path])
+    assert vx.max() > 0.08 and vx.min() < -0.05         # towards the rail, then back off it
+    r = sc.cell.get(sc.task["parts"][0]).params["size"][0] / 2
+    c = path[-1][1]
+    assert c[0] < rail_x - r - 0.03 and np.hypot(c[0], c[1]) < 1.2     # at rest clear of the rail, in reach
+
+
+def test_tilt_and_rail_only_for_rolling_balls():
+    with pytest.raises(ValueError):
+        TR.build(0, "belt", tilt=0.5)
+    with pytest.raises(ValueError):
+        TR.build(0, "roll", rolling="bottle", rail=True)
+    with pytest.raises(ValueError):
+        TR.build(0, "roll", tilt=2.0)
+    a, b = TR.build(3, "roll", count=2), TR.build(3, "roll", count=2, tilt=0.0, rail=False)
+    assert a.task["launches"] == b.task["launches"]     # without them: the scene as before
+
+
 def test_roll_track_learns_the_deceleration_and_predicts_where_it_stops():
     pr = TR.Product("ball", "sphere", (0.08,) * 3, 0.1, (1, 1, 0))
     rng = np.random.default_rng(0)

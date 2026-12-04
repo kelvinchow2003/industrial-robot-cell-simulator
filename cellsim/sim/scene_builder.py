@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from xml.sax.saxutils import quoteattr
 
+import math
+
 import mujoco
 import numpy as np
 
@@ -24,6 +26,11 @@ from .library import ROBOTS
 from .mathutil import rpy_to_quat
 
 TIMESTEP = 0.002
+RAIL_WIDTH = 0.03                # a table's optional rail (m)
+#: the rail is steel: a ball bounces off it (its contact wins over the part's, priority 2). Direct solref
+#: (stiffness 1/s², damping 1/s) — light damping, so a rubber ball comes back with e ≈ 0.6 of its speed
+RAIL_SOLREF = (20000.0, 45.0)
+RAIL_FRICTION = 0.3
 #: robot arm joint armature (kg·m²): see build_spec
 ARM_ARMATURE = 1.0e4
 
@@ -79,8 +86,19 @@ def _table_xml(obj: CellObject) -> str:
     sx, sy, h = (float(v) for v in obj.params["size"])
     top = 0.04
     leg = 0.05
-    parts = [f'<geom name="{obj.id}/top" type="box" size="{sx/2:.6g} {sy/2:.6g} {top/2:.6g}" '
-             f'pos="0 0 {h - top/2:.6g}" rgba="{_rgba(obj)}"/>']
+    # optional: the top tilted about the table's long (x) axis by "tilt" degrees — a table that isn't level
+    # (positive lowers the -y side) — and a "rail" {"height", "side": ±1} along a long edge, on the top
+    tilt = math.radians(float(obj.params.get("tilt", 0.0) or 0.0))
+    rail = obj.params.get("rail") or None
+    inner = [f'<geom name="{obj.id}/top" type="box" size="{sx/2:.6g} {sy/2:.6g} {top/2:.6g}" '
+             f'pos="0 0 {-top/2:.6g}" rgba="{_rgba(obj)}"/>']
+    if rail:
+        rh, rw = float(rail.get("height", 0.06)), RAIL_WIDTH
+        ry = float(rail.get("side", -1)) * (sy / 2 - rw / 2)
+        inner.append(f'<geom name="{obj.id}/rail" type="box" size="{sx/2:.6g} {rw/2:.6g} {rh/2:.6g}" '
+                     f'pos="0 {ry:.6g} {rh/2:.6g}" rgba="0.55 0.57 0.6 1" priority="2" condim="3" '
+                     f'friction="{RAIL_FRICTION:g} 0.005 0.0001" solref="-{RAIL_SOLREF[0]:g} -{RAIL_SOLREF[1]:g}"/>')
+    parts = [f'<body name="{obj.id}/surface" pos="0 0 {h:.6g}" euler="{tilt:.6g} 0 0">{"".join(inner)}</body>']
     lx, ly = sx / 2 - leg, sy / 2 - leg
     for i, (x, y) in enumerate([(lx, ly), (-lx, ly), (lx, -ly), (-lx, -ly)]):
         parts.append(f'<geom name="{obj.id}/leg{i}" type="box" size="{leg/2:.6g} {leg/2:.6g} {(h-top)/2:.6g}" '

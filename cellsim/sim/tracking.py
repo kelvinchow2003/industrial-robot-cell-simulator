@@ -85,6 +85,12 @@ ROLL_JERK = (0.2, 0.05)
 #: ~0.5 s after launch (σ ≈ 20 mm) knocked the ball and cost a chase; good picks were at σ ≈ 3–12 mm.
 ROLL_COMMIT_SIGMA = (0.015, 0.010)
 ROLL_COMMIT_WAIT = 0.8
+#: roll, harder motion (build(tilt=, rail=)): steepest tilt of the rolling table (deg) — steeper, the slope
+#: outpulls the weakest rolling resistance (ROLL_MU, the big ball) and a ball never stops; the rail's height (m).
+#: Below it a ball still creeps on down the slope at ~1 cm/s (0.6°) once it has "stopped": MuJoCo's rolling
+#: friction is a soft constraint (stiffer solimp only halves it) — slow enough for the robot to pick it
+ROLL_TILT_MAX = 0.9
+ROLL_RAIL_HEIGHT = 0.06
 #: camera on the robot base: (mast offset from the pedestal centre x-y (m), lens height (m), aim point, vertical
 #: fov (deg)) per motion
 BASE_CAMERA = {"roll": ((-0.15, 0.0), 1.75, (0.9, -0.35, 0.75), 70.0),
@@ -161,14 +167,19 @@ def _catalogue(rng: np.random.Generator, motion: str, rolling: str = "ball") -> 
 
 # --------------------------------------------------------------------------- the scene
 def build(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
-          rolling: str = "ball", sensing: str = "depth", color_source: str = "sharp"):
+          rolling: str = "ball", sensing: str = "depth", color_source: str = "sharp", tilt: float = 0.0,
+          rail: bool = False):
     """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw / roll) overrides the
     seed's choice. ``camera``: "overhead" (on a gantry above the work, looking straight down) or "base"
     (on a mast fixed to the robot's pedestal, looking out over the work at an angle — no gantry; it stays
     put because the base does). The camera choice doesn't change the scene's random draws. ``rolling`` (roll
     only): what is rolled along the table, "ball" or "bottle" (on its side). ``sensing``: how the camera
     locates the parts, from its "depth" image or its "color" image alone (belt and roll only); ``color_source``
-    (colour only): "sharp" frames, or the full emulated "d435" colour stream. Neither changes the random draws."""
+    (colour only): "sharp" frames, or the full emulated "d435" colour stream. Neither changes the random draws.
+    Roll only, to test the tracker on motion its model doesn't describe: ``tilt`` (deg, at most ROLL_TILT_MAX) —
+    the rolling table slopes across, down towards its far edge (negative: towards the robot), so the balls curve;
+    the robot isn't told. ``rail``: a rail along the far edge, and the balls are rolled at it so they bounce off.
+    Without them the scene (and its random draws) is as before."""
     from .cell import Cell
     from .commands import CommandStack
     from .scenes import Scene
@@ -177,6 +188,12 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     motion = motion or str(rng.choice(("belt", "fall", "throw")))     # (mixed: the seeds made before "roll")
     if motion not in MOTIONS:
         raise ValueError(f"motion must be one of {', '.join(MOTIONS)}")
+    if (tilt or rail) and motion != "roll":
+        raise ValueError("tilt and rail are for the roll motion")
+    if (tilt or rail) and rolling != "ball":
+        raise ValueError("tilt and rail are for rolling balls")
+    if abs(tilt) > ROLL_TILT_MAX:
+        raise ValueError(f"tilt must be within ±{ROLL_TILT_MAX}° (steeper, a ball wouldn't stop on the table)")
     if rolling not in ("ball", "bottle"):
         raise ValueError("rolling must be 'ball' or 'bottle'")
     why = sensing_problem(motion, sensing, color_source)
@@ -224,9 +241,19 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
         task["zone"] = {"centre": [0.82, 0.0, 0.75]}
     elif motion == "roll":
         # a long table the balls are rolled along (from the far end, towards and past the robot)
+        tparams = {"size": [2.8, 0.7, 0.75]}
+        if tilt:
+            tparams["tilt"] = float(tilt)                # the table's local -y side is the far edge (world +x)
+        if rail:
+            tparams["rail"] = {"height": ROLL_RAIL_HEIGHT, "side": -1}
         surf = run("add_object", {"item": "table", "object_name": "Rolling table", "pos": [0.9, 0.0, 0],
-                                  "rpy": [0, 0, math.pi / 2], "params": {"size": [2.8, 0.7, 0.75]}})["id"]
+                                  "rpy": [0, 0, math.pi / 2], "params": tparams})["id"]
         task.update(surface=surf, surface_top=0.75)
+        if tilt:
+            task["tilt"] = float(tilt)
+        if rail:
+            from .scene_builder import RAIL_WIDTH
+            task["rail"] = {"x": 0.9 + 0.35 - RAIL_WIDTH, "height": ROLL_RAIL_HEIGHT}
         cam_xy, cam_h, fov = (0.9 + u(-0.05, 0.05), u(-0.1, 0.1)), 2.6 + u(-0.1, 0.1), 62.0 + u(-2, 2)
         task["zone"] = {"centre": [0.9, 0.0, 0.75]}
     else:
@@ -319,6 +346,41 @@ def roll_decel(mu: float, r: float, shape: str = "sphere") -> float:
     return (2.0 / 3.0 if shape == "bottle" else 5.0 / 7.0) * mu * G / r
 
 
+def roll_slope_acc(tilt_deg: float, shape: str = "sphere") -> float:
+    """Acceleration (m/s²) down a slope of ``tilt_deg`` of a body rolling without slipping: g·sinθ·(5/7 ball,
+    2/3 solid cylinder) — the same inertia factor as rolling resistance."""
+    return (2.0 / 3.0 if shape == "bottle" else 5.0 / 7.0) * G * math.sin(math.radians(tilt_deg))
+
+
+def roll_path(x0: float, ang: float, v: float, a_rr: float, a_slope: float, dt: float = 0.004,
+              t_max: float = 15.0) -> np.ndarray:
+    """A ball's x-y path on a table sloping down towards +x: rolling resistance a_rr against the velocity,
+    a_slope along +x. Starts at (x0, 0), heading ``ang`` off +y. Ends where it comes to rest. (N, 2)"""
+    p, vel = np.array([x0, 0.0]), v * np.array([math.sin(ang), math.cos(ang)])
+    out = [p.copy()]
+    for _ in range(int(t_max / dt)):
+        s = float(np.linalg.norm(vel))
+        if s < 0.004 and a_slope < a_rr:
+            break
+        acc = np.array([a_slope, 0.0]) - (a_rr * vel / s if s > 1e-9 else 0.0)
+        vel = vel + acc * dt
+        p = p + vel * dt
+        out.append(p.copy())
+    return np.array(out)
+
+
+def _aim_on_slope(x0: float, x_end: float, v: float, a_rr: float, a_slope: float) -> float:
+    """The heading (rad off +y) that brings the ball to rest at x = x_end on the sloping table (bisection)."""
+    lo, hi = -1.0, 0.6
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        if roll_path(x0, mid, v, a_rr, a_slope)[-1, 0] > x_end:
+            hi = mid
+        else:
+            lo = mid
+    return (lo + hi) / 2
+
+
 def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | None = None) -> dict:
     """Where and how a part enters the cell (bottom-centre position, orientation, velocity, spin)."""
     u = rng.uniform
@@ -335,6 +397,17 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
         x_end = 0.9 + u(-0.2, 0.2) * (0.4 if bottle else 1.0)     # stays on the 0.7 m wide table
         y0 = -1.25
         ang = math.atan2(x_end - x0, d)                  # heading off +y (rad)
+        tilt, rail = float(task.get("tilt", 0.0) or 0.0), task.get("rail")
+        if rail and not bottle:
+            # rolled at the rail on the far edge (world +x), hitting it part way along; it bounces back in
+            x_hit = float(rail["x"]) - r
+            y_hit = y0 + u(0.65, 1.05)
+            ang = math.atan2(x_hit - x0, y_hit - y0)
+            v = math.sqrt(2 * a * max(d, 1.1 * math.hypot(x_hit - x0, y_hit - y0) + 0.25))
+        elif tilt and not bottle:
+            # the table slopes across (downhill towards +x): the ball curves, so it is aimed up the slope —
+            # like a putt's break — at the heading that brings it to rest at x_end
+            ang = _aim_on_slope(x0, x_end, v, a, roll_slope_acc(tilt, pr.shape))
         vel = np.array([math.sin(ang), math.cos(ang), 0.0]) * v
         spin = np.cross([0.0, 0.0, 1.0], vel) / r        # rolling without slipping: ω = ẑ × v / r
         # the free joint's velocity is that of the body origin — the ball's bottom, the contact point, which
@@ -352,7 +425,9 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
             return {"t": round(t, 3), "pos": [float(x) for x in pos], "quat": [float(x) for x in q],
                     "vel": [float(x) for x in vel], "spin": [float(x) for x in spin],
                     "origin_vel": [float(x) for x in vel], "mu_roll": float(mu)}
-        return {"t": round(t, 3), "pos": [float(x0), y0, float(task["surface_top"]) + 0.0005],
+        # (on a tilted table the top is higher on the robot's side: 0.9 is the table's centre line)
+        z0 = float(task["surface_top"]) + (0.9 - x0) * math.tan(math.radians(tilt)) + 0.0005
+        return {"t": round(t, 3), "pos": [float(x0), y0, z0],
                 "quat": [1.0, 0.0, 0.0, 0.0], "vel": [float(x) for x in vel], "spin": [float(x) for x in spin],
                 "origin_vel": [float(x) for x in v_o], "mu_roll": float(mu)}
     yaw = float(u(-math.pi, math.pi))

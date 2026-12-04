@@ -122,6 +122,10 @@ def main() -> None:
                     help="locate the parts from the camera's depth image, or its colour image alone")
     ap.add_argument("--color-source", default="sharp", choices=TR.COLOR_SOURCES,
                     help="colour sensing: sharp frames, or the full emulated D435 colour stream (slower)")
+    ap.add_argument("--tilt", type=float, default=0.0,
+                    help="roll: the rolling table slopes across by this much (deg, max 0.9; + = down away from the "
+                         "robot): the balls curve")
+    ap.add_argument("--rail", action="store_true", help="roll: a rail on the far edge; balls bounce off it")
     ap.add_argument("--video", action="store_true")
     ap.add_argument("--out", default=os.path.join(os.environ.get("TEMP", "."), "cellsim_track_eval"))
     a = ap.parse_args()
@@ -129,9 +133,10 @@ def main() -> None:
     rows = []
     for seed in _seeds(a.seeds):
         t0 = time.perf_counter()
-        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling, a.sensing, a.color_source)
+        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling, a.sensing, a.color_source, a.tilt, a.rail)
         tag = (f"{a.motion}_{a.rolling + '_' if a.motion == 'roll' else ''}{a.camera}"
-               f"{'_color_' + a.color_source if a.sensing == 'color' else ''}")
+               f"{'_color_' + a.color_source if a.sensing == 'color' else ''}"
+               f"{f'_tilt{a.tilt:g}' if a.tilt else ''}{'_rail' if a.rail else ''}")
         rec = Recorder(os.path.join(a.out, f"{tag}_{seed}.mp4")) if a.video else None
         ep = TR.Episode(sc, noise_mm=a.noise, on_frame=None)
         if rec is not None:
@@ -160,7 +165,7 @@ def main() -> None:
         print(json.dumps({k: d.get(k) for k in ("seed", "placed", "parts", "outcomes", "error", "wall_total_s")}),
               flush=True)
     ok = [r for r in rows if "error" not in r]
-    summ = {"motion": a.motion, "sensing": a.sensing, "color_source": a.color_source, "camera": a.camera,
+    summ = {"motion": a.motion, "tilt": a.tilt, "rail": a.rail, "sensing": a.sensing, "color_source": a.color_source, "camera": a.camera,
             "seeds": len(rows), "errors": len(rows) - len(ok),
             "placed": sum(r["placed"] for r in ok), "parts": sum(r["parts"] for r in ok)}
     outc: dict[str, int] = {}
