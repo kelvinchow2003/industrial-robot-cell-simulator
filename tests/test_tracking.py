@@ -243,6 +243,44 @@ def test_tilt_and_rail_only_for_rolling_balls():
     assert a.task["launches"] == b.task["launches"]     # without them: the scene as before
 
 
+def test_roll_launch_set_by_hand():
+    """roll_speed / roll_decel / roll_distance replace the random draws; any two fix the third, and the
+    rest of the scene (its random draws) stays as it was."""
+    base = TR.build(3, "roll", count=3)
+    sc = TR.build(3, "roll", count=3, roll_speed=0.7, roll_decel=0.15)
+    for l in sc.task["launches"]:
+        r = sc.cell.get(l["part"]).params["size"][0] / 2
+        assert abs(np.linalg.norm(l["vel"][:2]) - 0.7) < 1e-9
+        assert abs(TR.roll_decel(l["mu_roll"], r) - 0.15) < 1e-3
+    assert [l["pos"][1] for l in sc.task["launches"]] == [l["pos"][1] for l in base.task["launches"]]
+    assert [l["t"] for l in sc.task["launches"]] == [l["t"] for l in base.task["launches"]]
+    sc = TR.build(3, "roll", count=2, roll_speed=0.6, roll_distance=1.2)      # → a = v²/2d = 0.15
+    for l in sc.task["launches"]:
+        r = sc.cell.get(l["part"]).params["size"][0] / 2
+        assert abs(TR.roll_decel(l["mu_roll"], r) - 0.15) < 1e-3
+    sc = TR.build(3, "roll", count=2, roll_decel=0.2, roll_distance=1.0)      # → v = √(2·a·d)
+    for l in sc.task["launches"]:
+        assert abs(np.linalg.norm(l["vel"][:2]) - math.sqrt(0.4)) < 2e-3
+    for bad in ({"roll_speed": 0.5, "roll_decel": 0.1, "roll_distance": 1.0}, {"roll_speed": 9.0},
+                {"roll_speed": 3.0, "roll_distance": 0.2}):               # all three; too fast; a = 22.5 m/s²
+        with pytest.raises(ValueError):
+            TR.build(3, "roll", **bad)
+    with pytest.raises(ValueError):
+        TR.build(3, "belt", roll_speed=0.5)
+    with pytest.raises(ValueError):                                         # too weak to hold it on the slope
+        TR.build(3, "roll", tilt=0.8, roll_decel=0.1)
+
+
+def test_a_hand_set_ball_rolls_as_set():
+    """Physics check: launched at 0.6 m/s with 0.15 m/s² set, MuJoCo's ball stops about d = v²/2a away."""
+    sc = TR.build(0, "roll", count=1, roll_speed=0.6, roll_decel=0.15)
+    l = sc.task["launches"][0]
+    ep, path = _roll_alone(sc, 6.0)
+    t_stop, c_stop = next((t, c) for t, c, v in path if t > l["t"] + 0.3 and np.linalg.norm(v[:2]) < 0.02)
+    start = np.array(l["pos"][:2])
+    assert abs(np.linalg.norm(c_stop[:2] - start) - 0.6 ** 2 / (2 * 0.15)) < 0.15
+
+
 def test_roll_track_learns_the_deceleration_and_predicts_where_it_stops():
     pr = TR.Product("ball", "sphere", (0.08,) * 3, 0.1, (1, 1, 0))
     rng = np.random.default_rng(0)

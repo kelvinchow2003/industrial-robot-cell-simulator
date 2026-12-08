@@ -1,4 +1,5 @@
 """The moving-parts card in the Inspector: choosing depth or colour (and the colour frames)."""
+import math
 import os
 from pathlib import Path
 
@@ -66,3 +67,48 @@ def test_colour_is_greyed_out_for_parts_in_the_air(app):
     c = insp._fields["track_sensing"]
     assert not c.model().item(c.findData("color")).isEnabled()
     assert "air" in insp._fields["track_why"].text()
+
+
+def _type(insp, key, text):
+    f = insp._fields[key]
+    f.setText(text)
+    f.editingFinished.emit()
+    insp.refresh(force=True)
+
+
+def test_rolling_card_speed_slowing_distance(app):
+    """Speed / Slowing / Distance on a rolling card: blank = random; any two give the third; typing a third
+    lets go of the one edited longest ago; the parts' launches and rolling resistance follow; undo restores."""
+    s = Session(scenes.build("moving", 0, "roll").cell)
+    insp, sid = _inspector(s)
+    before = P.find_step(s.cell, sid)[2]["launches"]
+    assert all(insp._fields[k].text() == "" and insp._fields[k].placeholderText() == "auto" for k in tracking.ROLL_KEYS)
+    _type(insp, "roll_speed", "0.8")
+    _type(insp, "roll_decel", "0.2")
+    st = P.find_step(s.cell, sid)[2]
+    assert st["roll"] == {"roll_speed": 0.8, "roll_decel": 0.2, "roll_distance": None}
+    assert insp._fields["roll_distance"].text() == "" and insp._fields["roll_distance"].placeholderText() == "= 1.60 m"
+    l0 = st["launches"][0]
+    assert abs(math.hypot(*l0["vel"][:2]) - 0.8) < 1e-9 and l0["part"] == before[0]["part"]
+    r = s.cell.get(l0["part"]).params["size"][0] / 2
+    assert abs(tracking.roll_decel(s.cell.get(l0["part"]).params["rolling"], r) - 0.2) < 1e-3
+    _type(insp, "roll_distance", "1.0")                       # a third: lets go of speed (edited longest ago)
+    st = P.find_step(s.cell, sid)[2]
+    assert st["roll"] == {"roll_speed": None, "roll_decel": 0.2, "roll_distance": 1.0}
+    assert insp._fields["roll_speed"].placeholderText() == "= 0.63 m/s"
+    _type(insp, "roll_decel", "9")                            # clamped to the field's range: 2 m/s²
+    assert P.find_step(s.cell, sid)[2]["roll"]["roll_decel"] == 2.0
+    _type(insp, "roll_decel", "")                             # blank: random again (distance stays)
+    assert P.find_step(s.cell, sid)[2]["roll"] == {"roll_speed": None, "roll_decel": None, "roll_distance": 1.0}
+    assert insp._fields["roll_decel"].placeholderText() == "auto"
+    for _ in range(5):
+        s.stack.undo()
+    assert P.find_step(s.cell, sid)[2]["launches"] == before
+    assert all(v is None for v in (P.find_step(s.cell, sid)[2].get("roll") or {}).values())
+
+
+def test_roll_launch_refused_on_a_belt_card(app):
+    s = Session(scenes.build("moving", 0, "belt").cell)
+    rid, st = s.track_card()
+    with pytest.raises(Exception):
+        s.stack.run("set_roll_launch", {"step": st["id"], "roll_speed": 0.5})

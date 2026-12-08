@@ -126,6 +126,11 @@ def main() -> None:
                     help="roll: the rolling table slopes across by this much (deg, max 0.9; + = down away from the "
                          "robot): the balls curve")
     ap.add_argument("--rail", action="store_true", help="roll: a rail on the far edge; balls bounce off it")
+    ap.add_argument("--roll-speed", type=float, default=None, help="roll: launch speed (m/s; default random)")
+    ap.add_argument("--roll-decel", type=float, default=None,
+                    help="roll: deceleration on a level table (m/s²; default random)")
+    ap.add_argument("--roll-distance", type=float, default=None,
+                    help="roll: how far each part rolls before stopping (m; default random). At most two of the three")
     ap.add_argument("--video", action="store_true")
     ap.add_argument("--out", default=os.path.join(os.environ.get("TEMP", "."), "cellsim_track_eval"))
     a = ap.parse_args()
@@ -133,10 +138,14 @@ def main() -> None:
     rows = []
     for seed in _seeds(a.seeds):
         t0 = time.perf_counter()
-        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling, a.sensing, a.color_source, a.tilt, a.rail)
+        sc = TR.build(seed, a.motion, a.count, a.camera, a.rolling, a.sensing, a.color_source, a.tilt, a.rail,
+                      roll_speed=a.roll_speed, roll_decel=a.roll_decel, roll_distance=a.roll_distance)
         tag = (f"{a.motion}_{a.rolling + '_' if a.motion == 'roll' else ''}{a.camera}"
                f"{'_color_' + a.color_source if a.sensing == 'color' else ''}"
-               f"{f'_tilt{a.tilt:g}' if a.tilt else ''}{'_rail' if a.rail else ''}")
+               f"{f'_tilt{a.tilt:g}' if a.tilt else ''}{'_rail' if a.rail else ''}"
+               f"{f'_v{a.roll_speed:g}' if a.roll_speed is not None else ''}"
+               f"{f'_a{a.roll_decel:g}' if a.roll_decel is not None else ''}"
+               f"{f'_d{a.roll_distance:g}' if a.roll_distance is not None else ''}")
         rec = Recorder(os.path.join(a.out, f"{tag}_{seed}.mp4")) if a.video else None
         ep = TR.Episode(sc, noise_mm=a.noise, on_frame=None)
         if rec is not None:
@@ -165,7 +174,8 @@ def main() -> None:
         print(json.dumps({k: d.get(k) for k in ("seed", "placed", "parts", "outcomes", "error", "wall_total_s")}),
               flush=True)
     ok = [r for r in rows if "error" not in r]
-    summ = {"motion": a.motion, "tilt": a.tilt, "rail": a.rail, "sensing": a.sensing, "color_source": a.color_source, "camera": a.camera,
+    summ = {"motion": a.motion, "tilt": a.tilt, "rail": a.rail, "roll_speed": a.roll_speed,
+            "roll_decel": a.roll_decel, "roll_distance": a.roll_distance, "sensing": a.sensing, "color_source": a.color_source, "camera": a.camera,
             "seeds": len(rows), "errors": len(rows) - len(ok),
             "placed": sum(r["placed"] for r in ok), "parts": sum(r["parts"] for r in ok)}
     outc: dict[str, int] = {}

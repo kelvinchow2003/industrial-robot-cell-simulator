@@ -116,6 +116,8 @@ def make_step(stype: str, sid: str, **kw) -> dict:
                     seed=int(kw.get("seed", 0)),
                     # how the camera locates the parts: "depth", or "color" (its colour image alone, calibrated)
                     sensing=str(kw.get("sensing") or "depth"), color_source=str(kw.get("color_source") or "sharp"))
+        if kw.get("roll") is not None:            # rolling parts: launch speed / slowing / distance set by hand
+            step["roll"] = dict(kw["roll"])
         return step
     if stype == "palletize":
         from .pallet_pattern import DEFAULT_SPEC
@@ -263,6 +265,11 @@ def describe_program(cell: Cell, rid: str) -> list[dict]:
                      camera=s.get("camera"), conveyor=s.get("conveyor"), depth_noise_mm=s.get("noise_mm"),
                      sensing=s.get("sensing") or "depth", color_source=s.get("color_source") or "sharp",
                      summary=track_summary(cell, s))
+            if s.get("motion") == "roll":
+                from . import tracking
+                d["roll_launch"] = {"set_by_hand": {k: v for k, v in (s.get("roll") or {}).items() if v is not None},
+                                    "resolved": {k: (None if v is None else round(v, 4)) for k, v in
+                                                 tracking.roll_resolved(s.get("roll") or {}).items()}}
         elif s["type"] == "palletize":
             d.update(source=s.get("source"), pallet=s.get("pallet"), speed_pct=round(s.get("speed", 1) * 100),
                      summary=palletize_summary(cell, s), **pattern_mm(s.get("pattern") or {}))

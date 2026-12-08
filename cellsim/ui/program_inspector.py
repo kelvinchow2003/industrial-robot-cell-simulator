@@ -24,6 +24,50 @@ NOTE_STYLE = {"warn": "background:#fdf2df; border:1px solid #f1d9ad; color:#8a5a
               "ok": "background:#e7f6ee; border:1px solid #bfe6cf; color:#137a43;"}
 
 
+class AutoField(NumberField):
+    """A number that may be left blank: blank = "auto" (random). Shows a value worked out from the others
+    greyed (as its placeholder) when it isn't set by hand."""
+
+    def __init__(self, lo: float, hi: float, decimals: int, suffix: str):
+        super().__init__(lo, hi, decimals, suffix)
+        self._auto = True
+        self.setText("")
+        self.setPlaceholderText("auto")
+
+    def _parse(self) -> None:
+        if not self.text().strip():
+            self._auto = True
+            return
+        self._auto = False
+        super()._parse()
+
+    def value_or_none(self) -> float | None:
+        return None if self._auto else self.value()
+
+    def show(self, value: float | None, by_hand: bool) -> None:
+        """by_hand: the value as typed; else blank, with ``value`` (worked out) or "auto" greyed behind it."""
+        if self.hasFocus():
+            return
+        self.blockSignals(True)
+        self._auto = not by_hand
+        if by_hand and value is not None:
+            self.setValue(value)
+        else:
+            if value is not None:
+                self._value = float(value)
+            self.setText("")
+            self.setPlaceholderText(f"= {value:.{self.decimals}f}{self.suffix}" if value is not None else "auto")
+        self.blockSignals(False)
+
+
+#: the rolling card's launch fields: (step key, label, lo, hi, decimals, suffix, tooltip)
+ROLL_FIELDS = (("roll_speed", "Speed", 0.05, 3.0, 2, " m/s", "How fast each part is rolled in (m/s)."),
+               ("roll_decel", "Slowing", 0.02, 2.0, 2, " m/s²",
+                "How fast it slows down on a level table (m/s²) — its rolling resistance. The robot isn't told: "
+                "it estimates this from the camera."),
+               ("roll_distance", "Distance", 0.2, 3.0, 2, " m", "How far it rolls before it stops (m)."))
+
+
 class ProgramInspector(QFrame):
     status = Signal(str)
     add_waypoint_requested = Signal()
@@ -332,6 +376,19 @@ class ProgramInspector(QFrame):
         self._fields["track_source"] = src
         self._row(("Sees parts with", sens))
         self._row(("Colour frames", src))
+        if step.get("motion") == "roll":
+            self._section("How they're rolled in")
+            pairs = []
+            for key, label, lo, hi, dec, suf, tip in ROLL_FIELDS:
+                f = AutoField(lo, hi, dec, suf)
+                f.setToolTip(tip + "\nLeave blank for random (each part different).")
+                f.editingFinished.connect(lambda key=key, f=f: self._commit_roll(key, f))
+                self._fields[key] = f
+                pairs.append((label, f))
+            self._row(*pairs)
+            rh = QLabel("Blank = random. Set any two and the third follows (v² = 2·a·d).", objectName="subtle")
+            rh.setWordWrap(True)
+            self.col.addWidget(rh)
         why = QLabel(objectName="subtle")
         why.setWordWrap(True)
         self._fields["track_why"] = why
@@ -344,8 +401,45 @@ class ProgramInspector(QFrame):
         self.col.addSpacing(4)
         self.col.addWidget(rem)
 
+    def _commit_roll(self, key: str, field: AutoField) -> None:
+        """One of Speed / Slowing / Distance edited: at most two are set by hand — setting a third lets go of
+        the one edited longest ago."""
+        from ..sim import tracking
+        sid = self.state.step
+        try:
+            _, _, st = P.find_step(self.session.cell, sid)
+        except KeyError:
+            return
+        cur = {k: (st.get("roll") or {}).get(k) for k in tracking.ROLL_KEYS}
+        new = dict(cur)
+        new[key] = field.value_or_none()
+        recent = [k for k in getattr(self, "_roll_recent", []) if k != key]
+        if new[key] is not None:
+            self._roll_recent = [key] + recent
+        if sum(v is not None for v in new.values()) == 3:
+            # the other two: let go of the one edited longest ago (never edited here: distance, then slowing)
+            others = [k for k in reversed(tracking.ROLL_KEYS) if k != key]
+            age = {k: (recent.index(k) if k in recent else len(recent) + len(others) - others.index(k)) for k in others}
+            new[max(others, key=age.get)] = None
+        if new == cur:
+            self._load_track(st)
+            return
+        if self._run("set_roll_launch", {"step": sid, **new}):
+            v, a, d = tracking.roll_resolved(new).values()
+            parts = [f"{v:.2f} m/s" if v else None, f"slowing {a:.2f} m/s²" if a else None,
+                     f"rolls {d:.2f} m" if d else None]
+            self.status.emit("Rolled in at " + ", ".join(p for p in parts if p) if any(parts) else
+                             "Rolled in at random again")
+
     def _load_track(self, step: dict) -> None:
         from ..sim import tracking
+        if step.get("motion") == "roll":
+            hand = step.get("roll") or {}
+            shown = tracking.roll_resolved(hand)
+            for key in tracking.ROLL_KEYS:
+                f = self._fields.get(key)
+                if isinstance(f, AutoField):
+                    f.show(shown[key], hand.get(key) is not None)
         self._set("track_lbl", P.track_summary(self.session.cell, step))
         motion = step.get("motion") or "belt"
         sensing = step.get("sensing") or "depth"

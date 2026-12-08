@@ -99,6 +99,9 @@ class RandomScene(Command):
     rolling: str = "ball"                    # family "roll": what is rolled, "ball" or "bottle"
     sensing: str = "depth"                   # template "moving": locate parts from the "depth" or "color" image
     color_source: str = "sharp"              # ... colour: "sharp" frames or the full emulated "d435" stream
+    roll_speed: float | None = None          # family "roll": launch speed (m/s); None = random
+    roll_decel: float | None = None          # ... deceleration on a level table (m/s²); None = random
+    roll_distance: float | None = None       # ... how far it rolls before stopping (m); None = random
     _before: dict | None = None
     _after: dict | None = None
     _task: dict | None = None
@@ -110,7 +113,10 @@ class RandomScene(Command):
             try:
                 sc = scenes.build(self.template, int(self.seed), self.family, float(self.grasp_noise_mm),
                                   camera=str(self.camera), rolling=str(self.rolling), sensing=str(self.sensing),
-                                  color_source=str(self.color_source))
+                                  color_source=str(self.color_source),
+                                  roll_speed=None if self.roll_speed is None else float(self.roll_speed),
+                                  roll_decel=None if self.roll_decel is None else float(self.roll_decel),
+                                  roll_distance=None if self.roll_distance is None else float(self.roll_distance))
             except (ValueError, KeyError) as e:
                 raise CommandError(str(e.args[0]) if e.args else str(e)) from None
             self._after, self._task = sc.cell.to_dict(), sc.task
@@ -750,6 +756,59 @@ class UpdateStep(_ProgramCommand):
 
     def label(self) -> str:
         return "Edit step"
+
+
+@register
+@dataclass
+class SetRollLaunch(Command):
+    """A rolling-parts card's launch, set by hand: every part's speed (m/s), slowing on a level table (m/s²) and
+    how far it rolls (m). None = random (its seed's draw). At most two: v² = 2·a·d fixes the third. The parts'
+    rolling resistance changes with the slowing, so the physics is rebuilt (structural)."""
+    name: ClassVar[str] = "set_roll_launch"
+    summary: ClassVar[str] = ("A rolling-parts card: set every part's launch speed (roll_speed, m/s), slowing on a "
+                              "level table (roll_decel, m/s²) and distance it rolls (roll_distance, m); omitted or "
+                              "null = random. At most two of the three (v² = 2·a·d fixes the third).")
+    step: str = ""
+    roll_speed: float | None = None
+    roll_decel: float | None = None
+    roll_distance: float | None = None
+    _before: dict | None = None
+    _mus_before: dict | None = None
+
+    def do(self, cell: Cell) -> dict:
+        from . import program as P, tracking
+        try:
+            rid, i, st = P.find_step(cell, self.step)
+        except KeyError as e:
+            raise CommandError(str(e.args[0])) from None
+        vals = [None if v is None else float(v) for v in (self.roll_speed, self.roll_decel, self.roll_distance)]
+        try:
+            launches, mus = tracking.roll_relaunch(cell, st, *vals)
+        except ValueError as e:
+            raise CommandError(str(e.args[0])) from None
+        if self._before is None:
+            self._before = copy.deepcopy(cell.programs)
+            self._mus_before = {pid: cell.get(pid).params.get("rolling") for pid in mus}
+        new = copy.deepcopy(st)
+        new["launches"] = launches
+        new["roll"] = tracking.roll_settings(*vals)
+        cell.programs[rid]["steps"][i] = new
+        for pid, mu in mus.items():
+            cell.get(pid).params["rolling"] = mu
+        return {"step": self.step, "robot": rid, "roll_launch": tracking.roll_resolved(new["roll"])}
+
+    def undo(self, cell: Cell) -> None:
+        cell.programs = copy.deepcopy(self._before)
+        for pid, mu in (self._mus_before or {}).items():
+            obj = cell.objects.get(pid)
+            if obj is not None:
+                if mu is None:
+                    obj.params.pop("rolling", None)
+                else:
+                    obj.params["rolling"] = mu
+
+    def label(self) -> str:
+        return "Set rolling speed"
 
 
 @register

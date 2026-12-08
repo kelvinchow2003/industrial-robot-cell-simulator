@@ -168,7 +168,8 @@ def _catalogue(rng: np.random.Generator, motion: str, rolling: str = "ball") -> 
 # --------------------------------------------------------------------------- the scene
 def build(seed: int = 0, motion: str | None = None, count: int | None = None, camera: str = "overhead",
           rolling: str = "ball", sensing: str = "depth", color_source: str = "sharp", tilt: float = 0.0,
-          rail: bool = False):
+          rail: bool = False, roll_speed: float | None = None, roll_decel: float | None = None,
+          roll_distance: float | None = None):
     """A random but reproducible moving-part scene. ``motion`` (belt / fall / throw / roll) overrides the
     seed's choice. ``camera``: "overhead" (on a gantry above the work, looking straight down) or "base"
     (on a mast fixed to the robot's pedestal, looking out over the work at an angle — no gantry; it stays
@@ -179,7 +180,12 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     Roll only, to test the tracker on motion its model doesn't describe: ``tilt`` (deg, at most ROLL_TILT_MAX) —
     the rolling table slopes across, down towards its far edge (negative: towards the robot), so the balls curve;
     the robot isn't told. ``rail``: a rail along the far edge, and the balls are rolled at it so they bounce off.
-    Without them the scene (and its random draws) is as before."""
+    Without them the scene (and its random draws) is as before.
+    Roll only, set by hand instead of drawn (None: random, as before; the random draws don't change):
+    ``roll_speed`` — every part's launch speed (m/s); ``roll_decel`` — every part's deceleration on a level table
+    (m/s², from rolling resistance: each part's resistance is set to give it; the robot still isn't told);
+    ``roll_distance`` — how far each part rolls before it stops (m). Speed and distance together fix the
+    deceleration, so give at most two of the three."""
     from .cell import Cell
     from .commands import CommandStack
     from .scenes import Scene
@@ -196,6 +202,9 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
         raise ValueError(f"tilt must be within ±{ROLL_TILT_MAX}° (steeper, a ball wouldn't stop on the table)")
     if rolling not in ("ball", "bottle"):
         raise ValueError("rolling must be 'ball' or 'bottle'")
+    roll_problem = _roll_problem(motion, roll_speed, roll_decel, roll_distance, tilt, rolling)
+    if roll_problem:
+        raise ValueError(roll_problem)
     why = sensing_problem(motion, sensing, color_source)
     if why:
         raise ValueError(why)
@@ -224,6 +233,11 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     if motion == "roll":
         # each ball's own rolling resistance (the robot doesn't know it)
         mus = {pr.key: [round(float(u(*ROLL_MU)), 5) for _ in range(n)] for pr in products}
+        a_set = roll_decel
+        if a_set is None and roll_speed is not None and roll_distance is not None:
+            a_set = roll_speed ** 2 / (2 * roll_distance)          # v² = 2·a·d
+        if a_set is not None:                    # the same for every part: the resistance that gives it
+            mus = {pr.key: [round(roll_mu_for(a_set, pr.size[0] / 2, pr.shape), 6)] * n for pr in products}
 
     task = {"template": "moving", "seed": int(seed), "motion": motion, "robot": rob, "table": table,
             "instruction": (INSTRUCTIONS[motion] if not (motion == "roll" and rolling == "bottle") else
@@ -249,6 +263,9 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
         surf = run("add_object", {"item": "table", "object_name": "Rolling table", "pos": [0.9, 0.0, 0],
                                   "rpy": [0, 0, math.pi / 2], "params": tparams})["id"]
         task.update(surface=surf, surface_top=0.75)
+        for key, val in (("roll_speed", roll_speed), ("roll_decel", roll_decel), ("roll_distance", roll_distance)):
+            if val is not None:
+                task[key] = float(val)
         if tilt:
             task["tilt"] = float(tilt)
         if rail:
@@ -316,8 +333,57 @@ def build(seed: int = 0, motion: str | None = None, count: int | None = None, ca
     prog["steps"] = [P.make_step("track_pick", "track1", motion=motion, table=table, camera=cam,
                                  conveyor=task.get("conveyor"), surface=task.get("surface"),
                                  zone=task["zone"], products=task["products"],
-                                 launches=launches, seed=int(seed), sensing=sensing, color_source=color_source)]
+                                 launches=launches, seed=int(seed), sensing=sensing, color_source=color_source,
+                                 **({"roll": roll_settings(roll_speed, roll_decel, roll_distance)}
+                                    if motion == "roll" else {}))]
     return Scene(cell, task)
+
+
+ROLL_KEYS = ("roll_speed", "roll_decel", "roll_distance")
+
+
+def roll_settings(speed=None, decel=None, distance=None) -> dict:
+    """A rolling card's hand-set launch: the values given by hand (None = random)."""
+    return {k: (None if v is None else float(v)) for k, v in zip(ROLL_KEYS, (speed, decel, distance))}
+
+
+def roll_resolved(settings: dict) -> dict:
+    """All three of speed, deceleration and distance where two are set (v² = 2·a·d); else just those set."""
+    v, a, d = (settings.get(k) for k in ROLL_KEYS)
+    if v is not None and a is not None and d is None:
+        d = v * v / (2 * a)
+    elif v is not None and d is not None and a is None:
+        a = v * v / (2 * d)
+    elif a is not None and d is not None and v is None:
+        v = math.sqrt(2 * a * d)
+    return dict(zip(ROLL_KEYS, (v, a, d)))
+
+
+def roll_relaunch(cell, step: dict, speed=None, decel=None, distance=None) -> tuple[list, dict]:
+    """New launches for a rolling card's parts with this speed / deceleration / distance (None: random, as its
+    seed draws it), and each part's rolling resistance — (launches, {part id: μ_r}). The card's scene is drawn
+    again from its seed, so everything else (which part when, where from, which way) stays as it was. Raises
+    ValueError with a plain reason."""
+    if step.get("type") != "track_pick" or step.get("motion") != "roll":
+        raise ValueError("Speed and slowing are for a card picking rolling parts")
+    old = step.get("launches") or []
+    if not old:
+        raise ValueError("The card has no parts to roll")
+    surf = cell.objects.get(step.get("surface") or "")
+    sp = surf.params if surf is not None else {}
+    shapes = {p.get("shape") for p in step.get("products") or []}
+    sc = build(int(step.get("seed", 0)), "roll", count=len(old), rolling="bottle" if "bottle" in shapes else "ball",
+               tilt=float(sp.get("tilt", 0.0) or 0.0), rail=bool(sp.get("rail")), roll_speed=speed,
+               roll_decel=decel, roll_distance=distance)
+    new = sc.task["launches"]
+    same = ([l["product"] for l in new] == [l.get("product") for l in old] and
+            [p["size"] for p in sc.task["products"]] == [list(p["size"]) for p in step.get("products") or []])
+    if not same:
+        raise ValueError("This card's parts were changed since its scene was made, so they can't be relaunched "
+                         "— load a fresh rolling scene")
+    launches = [n | {"part": o["part"]} for n, o in zip(new, old)]
+    mus = {o["part"]: float(sc.cell.get(n["part"]).params["rolling"]) for n, o in zip(new, old)}
+    return launches, mus
 
 
 def sensing_problem(motion: str, sensing: str, color_source: str = "sharp") -> str | None:
@@ -344,6 +410,45 @@ def roll_decel(mu: float, r: float, shape: str = "sphere") -> float:
     m·a = -F,  I·α = F·r - μ_r·m·g,  a = r·α   →   a = μ_r·g / (r·(1 + I/(m r²))):
     a ball (I = 2/5·m·r²) 5/7 · μ_r·g / r, a full bottle on its side (a solid cylinder, I = 1/2·m·r²) 2/3 · μ_r·g / r."""
     return (2.0 / 3.0 if shape == "bottle" else 5.0 / 7.0) * mu * G / r
+
+
+def roll_mu_for(decel: float, r: float, shape: str = "sphere") -> float:
+    """The rolling resistance μ_r (m) that gives a deceleration ``decel`` (m/s²): roll_decel the other way round."""
+    return float(decel) * r / ((2.0 / 3.0 if shape == "bottle" else 5.0 / 7.0) * G)
+
+
+#: roll: limits of the hand-set launch (build(roll_speed=, roll_decel=, roll_distance=))
+ROLL_SPEED_RANGE = (0.05, 3.0)          # m/s
+ROLL_DECEL_RANGE = (0.02, 2.0)          # m/s²
+ROLL_DISTANCE_RANGE = (0.2, 3.0)        # m (the rolling table is 2.8 m long)
+
+
+def _roll_problem(motion: str, speed, decel, distance, tilt: float, rolling: str) -> str | None:
+    """Why these hand-set roll values can't be used (None: they can)."""
+    given = [k for k, v in (("roll_speed", speed), ("roll_decel", decel), ("roll_distance", distance))
+             if v is not None]
+    if not given:
+        return None
+    if motion != "roll":
+        return f"{', '.join(given)}: for the roll motion only"
+    if len(given) == 3:
+        return "give at most two of roll_speed, roll_decel and roll_distance (any two fix the third: v² = 2·a·d)"
+    for name, v, (lo, hi), unit in (("roll_speed", speed, ROLL_SPEED_RANGE, "m/s"),
+                                    ("roll_decel", decel, ROLL_DECEL_RANGE, "m/s²"),
+                                    ("roll_distance", distance, ROLL_DISTANCE_RANGE, "m")):
+        if v is not None and not (lo <= float(v) <= hi):
+            return f"{name} must be within {lo}–{hi} {unit}"
+    a = decel if decel is not None else (speed ** 2 / (2 * distance) if speed is not None and distance is not None
+                                        else None)
+    if a is not None and not (ROLL_DECEL_RANGE[0] <= a <= ROLL_DECEL_RANGE[1]):
+        return (f"that speed and distance mean a deceleration of {a:.3g} m/s², outside "
+                f"{ROLL_DECEL_RANGE[0]}–{ROLL_DECEL_RANGE[1]} m/s²")
+    if a is not None and tilt:
+        slope = roll_slope_acc(abs(float(tilt)), "bottle" if rolling == "bottle" else "sphere")
+        if a <= slope * 1.2:
+            return (f"a deceleration of {a:.3g} m/s² can't hold a ball on a {abs(tilt):g}° slope "
+                    f"(it pulls {slope:.3g} m/s²): it would never stop")
+    return None
 
 
 def roll_slope_acc(tilt_deg: float, shape: str = "sphere") -> float:
@@ -390,7 +495,12 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
         r = pr.size[0] / 2
         a = roll_decel(float(mu), r, pr.shape)
         d = u(1.15, 1.9)
-        v = math.sqrt(2 * a * d)
+        speed_set = task.get("roll_speed")
+        if task.get("roll_distance") is not None:
+            d = float(task["roll_distance"])
+        elif speed_set is not None:
+            d = float(speed_set) ** 2 / (2 * a)              # where it then stops
+        v = float(speed_set) if speed_set is not None else math.sqrt(2 * a * d)
         bottle = pr.shape == "bottle"
         # (a bottle lies across the table, as long as it is: keep it further in from the edges)
         x0 = 0.9 + u(-0.15, 0.15) * (0.4 if bottle else 1.0)
@@ -404,6 +514,8 @@ def _launch(rng, motion: str, task: dict, pr: Product, t: float, mu: float | Non
             y_hit = y0 + u(0.65, 1.05)
             ang = math.atan2(x_hit - x0, y_hit - y0)
             v = math.sqrt(2 * a * max(d, 1.1 * math.hypot(x_hit - x0, y_hit - y0) + 0.25))
+            if speed_set is not None:
+                v = float(speed_set)                         # by hand: it may not reach the rail
         elif tilt and not bottle:
             # the table slopes across (downhill towards +x): the ball curves, so it is aimed up the slope —
             # like a putt's break — at the heading that brings it to rest at x_end

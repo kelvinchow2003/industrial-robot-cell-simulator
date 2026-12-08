@@ -786,6 +786,20 @@ def edit_step(step: str, x_mm: float | None = None, y_mm: float | None = None, z
 
 
 @server.tool()
+def set_roll_launch(step: str, roll_speed: float | None = None, roll_decel: float | None = None,
+                    roll_distance: float | None = None) -> dict:
+    """A rolling-parts card (load_random_scene template='moving', family='roll'; step id from get_program): set
+    how every part is rolled in — roll_speed (launch speed, m/s, 0.05-3), roll_decel (how fast it slows on a
+    level table, m/s^2, 0.02-2), roll_distance (how far it rolls before stopping, m, 0.2-3). Omitted = random
+    (the card's seed draws it), so call with none to go back to random. At most two: v^2 = 2*a*d fixes the
+    third. The slowing comes from each part's rolling resistance; the robot still estimates it from the camera.
+    Undoable; the same as the card's Speed / Slowing / Distance fields in the app."""
+    return _call("execute", command="set_roll_launch",
+                 args={"step": step, "roll_speed": roll_speed, "roll_decel": roll_decel,
+                       "roll_distance": roll_distance})
+
+
+@server.tool()
 def remove_step(step: str) -> dict:
     """Delete a program step."""
     return _call("execute", command="remove_step", args={"step": step})
@@ -885,7 +899,8 @@ def list_scene_templates() -> dict:
 @server.tool()
 def load_random_scene(template: str = "pick_place", seed: int = 0, family: str = "mixed",
                       grasp_noise_mm: float = 0, camera: str = "overhead", rolling: str = "ball",
-                      sensing: str = "depth", color_source: str = "sharp") -> dict:
+                      sensing: str = "depth", color_source: str = "sharp", roll_speed: float | None = None,
+                      roll_decel: float | None = None, roll_distance: float | None = None) -> dict:
     """Replace the cell with one random training scene (undoable): a UR10e with a contact-mode gripper,
     parts on a table, a second table, a table camera, a wrist camera and the teacher's pick & place.
     template='depalletize' (family 'box'): a UR20 with a vacuum cup, a 2-3 layer box stack on a
@@ -907,11 +922,15 @@ def load_random_scene(template: str = "pick_place", seed: int = 0, family: str =
     colour image alone (calibrated rays onto the belt / table, each product's known size and colour); belt
     and roll only. color_source: 'sharp' (fast) or 'd435' (the emulated RealSense D435 colour stream at 60 fps,
     rolling shutter and motion blur; slower). edit_step changes both on an existing card.
+    roll_speed (m/s, 0.05-3), roll_decel (m/s^2 on a level table, 0.02-2), roll_distance (m, 0.2-3)
+    (family='roll'): set every part's launch by hand instead of at random — give at most two (v^2 = 2*a*d
+    fixes the third). The deceleration comes from rolling resistance; the robot still has to estimate it.
     The same template + seed always gives the same scene. run_program plays it; render_view or
     get_camera_image shows it."""
     return _call("execute", command="random_scene",
                  args={"template": template, "seed": seed, "family": family, "grasp_noise_mm": grasp_noise_mm,
-                       "camera": camera, "rolling": rolling, "sensing": sensing, "color_source": color_source})
+                       "camera": camera, "rolling": rolling, "sensing": sensing, "color_source": color_source,
+                       "roll_speed": roll_speed, "roll_decel": roll_decel, "roll_distance": roll_distance})
 
 
 @server.tool()
